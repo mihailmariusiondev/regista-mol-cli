@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "regista-mol-cli"
+version = "2.1.0"
+license = "MIT"
+license-files = ["LICENSE"]
+description = "Read-only client for Romanian municipal official gazettes (Regista and eMOL)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+regista-mol = "regista_mol:main"
+
+[dependency-groups]
+dev = ["pytest==9.2.0", "pytest-socket==0.8.1"]
+
+[tool.setuptools]
+py-modules = ["regista_mol"]
+packages = ["regista_mol_schemas"]
+
+[tool.setuptools.package-data]
+regista_mol_schemas = ["responses.json"]
+
+[tool.pytest.ini_options]
+addopts = "--disable-socket"
+testpaths = ["tests"]

@@ -1,0 +1,20 @@
+---
+name: regista-mol-cli
+description: Read and download public Romanian municipal decisions (HCL), mayor's dispositions, drafts, financial documents and notices from the Monitorul Oficial Local of a town, on Regista (e.g. livezi.regista.ro) or eMOL (e.g. emol.ro/dej-cj). Use it to find a council decision or its annex by number, year or text, to check what a town published, or to fetch the signed PDF, even if the user only says "hotărâre", "HCL", "dispoziție" or "primăria publică".
+---
+
+# Municipal Official Gazette (Regista and eMOL)
+
+Run `regista-mol` from PATH. The repo README has the register list, the JSON and exit-code contract and the notes on sessions.
+
+- First `registers --json` to see what the town publishes (the same code works for every Regista town). Pass `--municipality SUBDOMAIN` (eMOL: the locality code, e.g. `dej-cj`) and `--source emol` for eMOL towns. There is no default town: without the flag the CLI reads `REGISTA_MOL_MUNICIPALITY` / `REGISTA_MOL_EMOL_LOCALITY` from the environment or `~/.config/regista-mol/config`, else exits 2 `no_municipality`.
+- `list --year YEAR --query TEXT --json`: approved decisions by default. `--register` takes an ID, a slug fragment or an alias (`decisions`, `drafts`, `dispositions`, `draft-dispositions`, `statute`; Regista also `financial`, `minutes`, `marriages`, `notices`; eMOL also `hcl`, `phcl`, `dp`, `pdp`; anything else: a category key from `registers`). `--from`/`--to` (YYYY, YYYY-MM or YYYY-MM-DD) keep records dated in a range, e.g. one month. Matching ignores case and accents. Without `--year`, Regista scans the whole register. eMOL scans every listed year for its four main registers and two input registries. Its finance and other-document routes show only the year served anonymously (other years need a session POST the CLI does not make). An unavailable requested year returns exit 4.
+- `list --limit N` bounds the result and, without `--query`/`--from`/`--to`, the paging (`outcome` `truncated`).
+- Not possible: listing every supported town (no public index; try the subdomain or locality code) or searching inside the PDFs (download, then read the PDF).
+- `download ID --register R --year YEAR --out FILE --json` with the ID from `list`; on eMOL `--annexes` gets the decision's annex ZIP instead (exit 4 `no_attachment` when it has none); the JSON gives bytes and SHA-256, so compare against any earlier copy. It refuses to overwrite.
+- A town with an empty list may simply not have started publishing (some towns have only a draft register, many small towns have nothing): say "not published", not "does not exist".
+- Cite the record with raw path, URL and UTC time from the JSON `responses`. Read the signed decision and annex before interpreting a title, and verify a name against independent identifiers (cadastral number, address) before attributing the record.
+- The public routes require no login, token, cookie or session. Global flags (`--json`, `--fresh`, `--max-age`, `--source`, `--municipality`) work before or after the command; `--help` lists them. Exit 5 means refused, throttled or challenged (any status code): stop; the CLI writes a per-host cool-down (honouring `Retry-After`) and refuses that host until it ends (`doctor --json` shows `cooldowns`). Exit 4 with `retryable: true` = 5xx or network, try once later. Flags are never abbreviated.
+- `outcome` separates `empty` (register has no rows or none that year: say "not published") from `not_found` (rows exist, query matches none). Items carry `source_url` and `retrieved_utc` to cite. `--year` on a static document (statute, regulations) is exit 4, not an empty list. `doctor --json` is the offline health check.
+
+- Run `selftest --live` for the configured town to exercise its public reads and download a discovered attachment to a temporary directory. `selftest` alone is offline. Exit 4 `drift` names a changed response field and command. Missing or invalid optional fields produce warnings in `note` and return the available data. `--soft-drift` remains accepted for existing callers.

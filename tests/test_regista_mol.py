@@ -1,0 +1,459 @@
+"""Offline tests: the URL opener is faked, sockets are blocked by pytest-socket (--disable-socket)."""
+import importlib
+import io
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+FIX = ROOT / "tests" / "fixtures"
+COMMANDS = {"registers", "doctor", "list", "download", "selftest"}
+SITE = [(r"/counter/", b"%PDF-1.4 synthetic"), (r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", (FIX / "home.html").read_bytes()),
+        (r"/910012\?draw", (FIX / "records.json").read_bytes()), (r"/910012$", (FIX / "register.html").read_bytes())]
+EMOL = [(r"emol\.ro/robots\.txt$", b""), (r"emol\.ro/example-xx/$", (FIX / "emol-home.html").read_bytes()),
+        (r"/registru-hcl/\?an=2026&page=1$", (FIX / "emol-hcl.html").read_bytes())]
+
+
+class Resp:
+    def __init__(self, body, headers=None):
+        self.status, self.body, self.headers = 200, body, headers or {}
+
+    def read(self):
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+@pytest.fixture
+def cli(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))  # never the real user config
+    monkeypatch.setenv("REGISTA_MOL_MUNICIPALITY", "exampletown")
+    monkeypatch.setenv("REGISTA_MOL_EMOL_LOCALITY", "example-xx")
+    sys.path.insert(0, str(ROOT))
+    mod = importlib.reload(importlib.import_module("regista_mol"))
+    sys.path.remove(str(ROOT))
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    calls, routes = [], []
+
+    class Opener:
+        def open(self, request, timeout=None):
+            assert request.get_method() == "GET"
+            calls.append(request.full_url)
+            for pattern, reply in routes:
+                if re.search(pattern, request.full_url):
+                    if isinstance(reply, int):
+                        raise mod.HTTPError(request.full_url, reply, "err", {"Retry-After": "120"}, io.BytesIO(b""))
+                    if isinstance(reply, Exception):
+                        raise reply
+                    return reply if isinstance(reply, Resp) else Resp(reply)
+            raise AssertionError(f"unexpected request {request.full_url}")
+    monkeypatch.setattr(mod, "build_opener", lambda *handlers: Opener())
+
+    def run(*argv, route=()):
+        routes[:] = list(route)
+        monkeypatch.setattr(sys, "argv", ["regista-mol", "--cache", str(tmp_path / "cache"), *argv])
+        return mod.main()
+
+    run.calls, run.mod, run.home = calls, mod, tmp_path
+    return run
+
+
+def envelope(capsys):
+    env = json.loads(capsys.readouterr().out)
+    assert set(env) >= {"schema_version", "ok", "outcome", "exit_code", "data", "error"}
+    if env["error"]:
+        assert set(env["error"]) == {"code", "message", "retryable", "write_happened", "next_step"}
+        assert env["error"]["write_happened"] is False
+    return env
+
+
+def test_registers(cli, capsys):
+    assert cli("--json", "registers", route=SITE) == 0
+    regs = envelope(capsys)["data"]["registers"]
+    assert [r["id"] for r in regs] == ["910012", "910015"]
+    assert regs[0]["url"] == "https://exampletown.regista.ro/monitorul-oficial-local/hotarari-ale-autoritatii-deliberative/registrul-pentru-evidenta-hotararilor/910012"
+
+
+def test_list_parses_records(cli, capsys):
+    assert cli("--json", "list", route=SITE) == 0
+    env = envelope(capsys)
+    first = env["data"]["items"][0]
+    assert (first["id"], first["number"], first["title"], first["date"], first["type"]) == ("950001", "12", "Aprobarea bugetului local fictiv pe anul 2026", "2026-01-01", "Individual")
+    assert first["attachments"] == ["https://exampletown.regista.ro/counter/download_approved_council_decision_files/fixture-record/910012"]
+    assert first["initiators"] == ["Irina Exemplu-Fixtură"] and first["source_url"] and first["retrieved_utc"]
+
+
+def test_emol_registers_and_list(cli, capsys):
+    assert cli("--json", "--source", "emol", "registers", route=EMOL) == 0
+    assert [r["id"] for r in envelope(capsys)["data"]["registers"]] == ["registru-hcl", "registru-dp"]
+    assert cli("--json", "--source", "emol", "list", "--year", "2026", route=EMOL) == 0
+    items = envelope(capsys)["data"]["items"]
+    assert [(i["id"], i["number"], i["year"], i["date"], i["status"]) for i in items] == [
+        ("970001", "7", "2026", "2026-02-10", "Adoptată"), ("970002", "8", "2026", "2026-03-05", "Adoptată")]
+    assert items[1]["title"] == "Hotărâre fictivă fără anexă & statului de funcții" and items[1]["attachments"] == []
+    assert items[0]["attachments"] == ["https://emol.ro/pluginfile.php/987654321/fixture-hcl-7.pdf", "https://emol.ro/pluginfile.php/987654321/fixture-hcl-7-v1.pdf"]
+
+
+def test_list_query_miss_is_not_found(cli, capsys):
+    assert cli("--json", "list", "--query", "nimic", route=SITE) == 0
+    assert envelope(capsys)["outcome"] == "not_found"
+
+
+def test_list_limit_truncates(cli, capsys):
+    assert cli("--json", "list", "--limit", "1", route=SITE) == 0
+    env = envelope(capsys)
+    assert env["outcome"] == "truncated" and env["data"]["count"] == 1
+
+
+def test_download_writes_only_the_new_local_file(cli, capsys):
+    out = cli.home / "hcl.pdf"
+    assert cli("--json", "download", "950001", "--out", str(out), route=SITE) == 0
+    assert out.read_bytes().startswith(b"%PDF") and envelope(capsys)["data"]["bytes"] == len(out.read_bytes())
+    assert cli("--json", "download", "950001", "--out", str(out), route=SITE) == 2  # never overwrites
+    capsys.readouterr()
+
+
+def test_usage_error(cli, capsys):
+    assert cli("--json", "list", "--year", "12") == 2
+    assert envelope(capsys)["outcome"] == "usage" and cli.calls == []
+
+
+@pytest.mark.parametrize("code", [401, 403, 429])
+def test_refusal_blocks_with_durable_cooldown(cli, capsys, code):
+    # these sites have no credentials, so 401/403 map to blocked (exit 5), like 429
+    assert cli("--json", "registers", route=[(r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", code)]) == 5
+    assert envelope(capsys)["outcome"] == "blocked"
+    cli.calls.clear()
+    assert cli("--json", "registers", "--fresh", route=[(r"/robots\.txt$", b"")]) == 5
+    assert all(u.endswith("/robots.txt") for u in cli.calls)  # the register page is never re-requested
+    capsys.readouterr()
+
+
+def test_browser_challenge_blocks(cli, capsys):
+    assert cli("--json", "registers", route=[(r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", b"<p>Verifying your browser</p>")]) == 5
+    assert envelope(capsys)["outcome"] == "blocked"
+
+
+def test_upstream_5xx_three_attempts_then_exit_4(cli, capsys):
+    assert cli("--json", "registers", route=[(r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", 503)]) == 4
+    env = envelope(capsys)
+    assert env["error"]["retryable"] is True and sum(u.endswith("/monitorul-oficial-local") for u in cli.calls) == 3
+
+
+@pytest.mark.parametrize("flag", ["--con", "--sen", "--lim", "--que", "--js", "--fre"])
+def test_abbreviated_flags_rejected(cli, capsys, flag):
+    assert cli("list", flag, "1", "--json") == 2
+    assert envelope(capsys)["error"]["code"] == "usage"
+
+
+def test_doctor_offline(cli, capsys):
+    assert cli("--json", "doctor") == 0 and cli.calls == []
+    data = envelope(capsys)["data"]
+    assert set(data["exit_codes"]) == {"0", "1", "2", "3", "4", "5"}
+    assert data["auth_source"] == "none" and data["secret_names"] == []
+
+
+def test_doctor_live_is_one_request_even_on_503(cli, capsys):
+    assert cli("--json", "doctor", "--live", route=[(r"/robots\.txt$", 503)]) == 4
+    assert envelope(capsys)["outcome"] != "ok" and len(cli.calls) == 1
+
+
+CF_PAGE = b'<!doctype html><title>Just a moment...</title><script src="/cdn-cgi/challenge-platform/x"></script>'
+
+
+@pytest.mark.parametrize("argv", [("doctor", "--live"), ("registers",)])
+def test_503_challenge_blocks_with_cooldown_and_no_retry(cli, capsys, argv):
+    if argv == ("registers",):  # header only, on a data page
+        route = [(r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", challenge_503(cli, {"cf-mitigated": "challenge"}, b""))]
+    else:  # header and body, on doctor's single robots.txt request
+        route = [(r"/robots\.txt$", challenge_503(cli, {"cf-mitigated": "challenge"}, CF_PAGE))]
+    assert cli("--json", *argv, route=route) == 5
+    assert envelope(capsys)["outcome"] == "blocked"
+    assert len([u for u in cli.calls if not u.endswith("/robots.txt")]) == (1 if argv == ("registers",) else 0)
+    assert list((cli.home / "cache").glob("*.cooldown.json"))
+
+
+def challenge_503(cli, headers, body):
+    return cli.mod.HTTPError("https://exampletown.regista.ro/x", 503, "challenge", headers, io.BytesIO(body))
+
+
+def test_200_challenge_header_blocks(cli, capsys):
+    reply = Resp(b"<html></html>", {"cf-mitigated": "challenge"})
+    assert cli("--json", "registers", route=[(r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", reply)]) == 5
+    assert envelope(capsys)["outcome"] == "blocked"
+
+
+def test_municipality_required_without_default(cli, capsys, monkeypatch):
+    monkeypatch.delenv("REGISTA_MOL_MUNICIPALITY")
+    assert cli("--json", "registers") == 2
+    env = envelope(capsys)
+    assert env["outcome"] == "no_municipality" and "REGISTA_MOL_MUNICIPALITY" in env["error"]["next_step"] and cli.calls == []
+    assert cli("--json", "doctor") == 0  # the offline health check still works unconfigured
+    assert envelope(capsys)["data"]["municipality"] is None
+
+
+def test_municipality_is_case_insensitive(cli, capsys):
+    assert cli("--json", "--municipality", "OtherTown", "registers", route=SITE) == 0
+    assert cli.calls[0] == "https://othertown.regista.ro/robots.txt"
+
+
+def test_municipality_from_config_file(cli, capsys, monkeypatch):
+    monkeypatch.delenv("REGISTA_MOL_MUNICIPALITY")
+    monkeypatch.delenv("REGISTA_MOL_EMOL_LOCALITY")
+    conf = cli.home / "config" / "regista-mol" / "config"
+    conf.parent.mkdir(parents=True)
+    conf.write_text("# setup\nREGISTA_MOL_MUNICIPALITY=othertown\nREGISTA_MOL_EMOL_LOCALITY='other-yy'\n")
+    assert cli("--json", "registers", route=SITE) == 0
+    assert cli.calls[0] == "https://othertown.regista.ro/robots.txt"
+    capsys.readouterr()
+    assert cli("--json", "--source", "emol", "doctor") == 0
+    assert envelope(capsys)["data"]["municipality"] == "other-yy"
+
+
+def test_no_remote_write_verbs():
+    help_text = subprocess.run([sys.executable, str(ROOT / "regista_mol.py"), "--help"], capture_output=True, text=True).stdout
+    assert set(re.search(r"\{(registers[^}]*)\}", help_text).group(1).split(",")) == COMMANDS
+
+
+def test_every_command_has_help():
+    for cmd in COMMANDS:
+        r = subprocess.run([sys.executable, str(ROOT / "regista_mol.py"), cmd, "--help"], capture_output=True, text=True)
+        assert r.returncode == 0 and "usage:" in r.stdout
+
+
+def test_config_example_uses_fictional_settings(cli, capsys, monkeypatch):
+    monkeypatch.delenv("REGISTA_MOL_MUNICIPALITY")
+    monkeypatch.delenv("REGISTA_MOL_EMOL_LOCALITY")
+    config = cli.home / "config" / "regista-mol" / "config"
+    config.parent.mkdir(parents=True)
+    config.write_text((ROOT / "config.example").read_text())
+    for source, town in (("regista", "exampletown"), ("emol", "example-xx")):
+        assert cli("doctor", "--source", source, "--json") == 0
+        assert envelope(capsys)["data"]["municipality"] == town
+
+
+def test_date_range_and_options_before_the_command(cli, capsys):
+    assert cli("--json", "--from", "2026-01", "--to", "2026-01", "list", route=SITE) == 0  # list options before the command
+    env = envelope(capsys)
+    assert env["data"]["items"] and all(i["date"].startswith("2026-01") for i in env["data"]["items"])
+    assert cli("--json", "list", "--from", "2027", route=SITE) == 0
+    assert envelope(capsys)["outcome"] == "not_found"
+    assert cli("--json", "list", "--to", "26-01") == 2
+    capsys.readouterr()
+
+
+def test_register_aliases_skip_the_regulations(cli):
+    regs = [{"id": str(i), "key": k} for i, k in enumerate((
+        "regulamentele-privind-procedurile-administrative/regulamentul-circulatia-proiectelor-de-hotarari-ale-autoritatii-deliberative",
+        "regulamentele-privind-procedurile-administrative/regulamentul-circulatia-proiectelor-de-dispozitii-ale-autoritatii-executive",
+        "hotararile-autoritatii-deliberative/registrul-pentru-evidenţa-proiectelor-de-hotarari-ale-autoritatii-deliberative",
+        "hotararile-autoritatii-deliberative/registrul-pentru-evidenta-hotararilor-autoritatii-deliberative",
+        "dispozitiile-autoritatii-executive/registrul-pentru-evidenta-proiectelor-de-dispozitii-ale-autoritatii-executive",
+        "dispozitiile-autoritatii-executive/registrul-pentru-evidenta-dispozitiilor-autoritatii-executive",
+        "documente-si-informatii-financiare"))]
+    def pick(alias):
+        return cli.mod.Client.pick(None, regs, alias, cli.mod.ALIASES)["id"]
+    assert [pick(a) for a in ("drafts", "decisions", "draft-dispositions", "dispositions", "financial")] == ["2", "3", "4", "5", "6"]
+
+
+def test_drift_reports_missing_record_title(cli, capsys):
+    records = json.loads((FIX / "records.json").read_text())
+    del records["data"][0]["councilDecisionMetadata"]["approvedCouncilDecisionTitle"]
+    route = [(r"/910012\?draw", json.dumps(records).encode()), *SITE]
+    assert cli("--json", "list", route=route) == 4
+    env = envelope(capsys)
+    assert env["outcome"] == "drift"
+    assert "list" in env["error"]["message"]
+    assert "councilDecisionMetadata.approvedCouncilDecisionTitle" in env["error"]["message"]
+    assert cli("--json", "list", "--fresh", route=SITE) == 0
+    assert envelope(capsys)["data"]["items"][0]["title"] == "Aprobarea bugetului local fictiv pe anul 2026"
+
+
+def test_selftest_offline_never_opens_http(cli, capsys):
+    assert cli("selftest", "--json") == 0
+    assert not cli.calls
+    assert [step["status"] for step in envelope(capsys)["data"]["checks"]] == ["ok", "n.a.", "n.a.", "n.a.", "n.a."]
+
+
+def test_selftest_discovers_download_id(cli, capsys):
+    assert cli("selftest", "--live", "--json", route=SITE) == 0
+    checks = envelope(capsys)["data"]["checks"]
+    assert [(step["command"], step["status"]) for step in checks] == [
+        ("doctor", "ok"), ("registers", "ok"), ("list", "ok"), ("download", "ok"), ("doctor --live", "ok"),
+    ]
+    assert sum("/counter/" in url for url in cli.calls) == 1
+
+
+@pytest.mark.parametrize("command,field,pattern,body", [
+    ("registers", "registers", r"/monitorul-oficial-local$", b"<html></html>"),
+    ("list", "recordsFiltered", r"/910012\?draw", b'{"data": [], "recordsFiltered": []}'),
+    ("download", "attachment", r"/counter/", b"<html>Not a PDF</html>"),
+])
+def test_selftest_drift_row_names_command_and_field(cli, capsys, command, field, pattern, body):
+    assert cli("selftest", "--live", "--json", route=[(pattern, body), *SITE]) == 4
+    checks = envelope(capsys)["data"]["checks"]
+    failed, = [row for row in checks if row["status"] == "fail"]
+    assert failed["command"] == command
+    assert failed["reason"].startswith(f"{command}: {field}:")
+
+
+def test_selftest_stops_after_block(cli, capsys):
+    assert cli("selftest", "--live", "--json", route=[(r"/robots\.txt$", 403)]) == 4
+    checks = envelope(capsys)["data"]["checks"]
+    assert [step["status"] for step in checks] == ["ok", "fail", "n.a.", "n.a.", "n.a."]
+    assert len(cli.calls) == 1
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_block_next_step_and_recovery(cli, capsys, status):
+    home = r"/monitorul-oficial-local$"
+    assert cli("registers", "--json", route=SITE) == 0
+    envelope(capsys)
+    assert cli("registers", "--json", "--fresh", route=[(home, status), *SITE]) == 5
+    assert "doctor --json" in envelope(capsys)["error"]["next_step"]
+    cli.calls.clear()
+    assert cli("doctor", "--json") == 0
+    cooldowns = envelope(capsys)["data"]["cooldowns"]
+    assert cooldowns[0]["active"] and not cli.calls
+    assert cli("registers", "--json", route=SITE) == 5 and not cli.calls
+    envelope(capsys)
+    path, = (cli.home / "cache").glob("*.cooldown.json")
+    path.write_text(json.dumps({**cooldowns[0], "until": 0}))
+    assert cli("registers", "--json", route=SITE) == 0
+    assert envelope(capsys)["data"]["count"] == 2
+
+
+def test_network_next_step_matches_recovery(cli, capsys):
+    failed = r"/monitorul-oficial-local$", cli.mod.URLError("network offline")
+    assert cli("registers", "--json", route=[failed, *SITE]) == 4
+    error = envelope(capsys)["error"]
+    assert error["code"] == "upstream" and error["retryable"]
+    assert error["next_step"] == "check connectivity and retry the same read once later"
+    assert cli("registers", "--json", route=SITE) == 0
+    assert envelope(capsys)["data"]["count"] == 2
+
+
+@pytest.mark.parametrize("replacement,flag", [
+    ("", ()),
+    ("&quot;dataemitere&quot;: null, ", ()),
+    ("&quot;dataemitere&quot;: &quot;&quot;, ", ()),
+    ("&quot;dataemitere&quot;: [1], ", ()),
+    ("&quot;dataemitere&quot;: [1], ", ("--soft-drift",)),
+])
+def test_optional_emol_field_warns_and_keeps_records(cli, capsys, replacement, flag):
+    body = (FIX / "emol-hcl.html").read_text().replace(
+        "&quot;dataemitere&quot;: &quot;2026-02-10&quot;, ", replacement)
+    route = ((r"/registru-hcl/", body.encode()), *EMOL)
+    assert cli("list", "--year", "2026", "--source", "emol", "--json", *flag, route=route) == 0
+    output = envelope(capsys)
+    assert "list: dataemitere:" in output["note"]
+    assert output["data"]["items"][0]["date"] is None
+    assert output["data"]["count"] == 2
+
+
+def test_optional_nested_emol_attachment_keeps_other_versions(cli, capsys):
+    body = (FIX / "emol-hcl.html").read_text().replace(
+        "&quot;documentsversions&quot;: {", "&quot;documentsversions&quot;: {&quot;invalid&quot;: [42], ")
+    assert cli("list", "--year", "2026", "--source", "emol", "--json",
+               route=[(r"/registru-hcl/", body.encode()), *EMOL]) == 0
+    output = envelope(capsys)
+    assert "list: documentsversions['invalid']:" in output["note"]
+    assert len(output["data"]["items"][0]["attachments"]) == 2
+
+
+def test_optional_regista_fields_keep_record(cli, capsys):
+    records = json.loads((FIX / "records.json").read_text())
+    records["data"][0]["initiators"] = [42, {"name": "Council"}]
+    records["data"][0]["character"] = {}
+    records["data"][0]["new_site_field"] = {"unexpected": True}
+    assert cli("list", "--json", route=[(r"/910012\?draw", json.dumps(records).encode()), *SITE]) == 0
+    output = envelope(capsys)
+    assert "list: initiators[0]:" in output["note"] and "list: character:" in output["note"]
+    assert "new_site_field" not in output["note"]
+    assert output["data"]["items"][0]["initiators"] == ["Council"]
+
+
+@pytest.mark.parametrize("args", [(), ("list", "--limit", "0")])
+def test_flag_usage_errors_never_fetch(cli, capsys, args):
+    assert cli("--json", *args) == 2
+    assert envelope(capsys)["error"]["code"] == "usage"
+    assert cli.calls == []
+
+
+def test_download_existing_path_fails_before_request(cli, capsys):
+    path = cli.home / "existing"
+    path.write_bytes(b"previous")
+    assert cli("--json", "download", "950001", "--out", str(path), route=SITE) == 2
+    assert envelope(capsys)["error"]["code"] == "usage"
+    assert path.read_bytes() == b"previous" and not cli.calls
+
+
+def test_download_race_preserves_existing_path(cli, capsys, monkeypatch):
+    path = cli.home / "raced"
+    save = cli.mod.save
+
+    def racing_save(destination, data, *, exclusive=False):
+        if destination == path:
+            path.write_bytes(b"another writer's file")
+        save(destination, data, exclusive=exclusive)
+
+    monkeypatch.setattr(cli.mod, "save", racing_save)
+    assert cli("--json", "download", "950001", "--out", str(path), route=SITE) == 1
+    assert envelope(capsys)["error"]["code"] == "error"
+    assert path.read_bytes() == b"another writer's file"
+
+
+def test_robots_denial_is_not_a_retryable_cooldown(cli, capsys):
+    robots = r"/robots\.txt$", b"User-agent: *\nDisallow: /monitorul-oficial-local\n"
+    assert cli("registers", "--json", route=[robots, *SITE]) == 5
+    assert "robots.txt" in envelope(capsys)["error"]["next_step"]
+    assert len(cli.calls) == 1
+
+
+@pytest.mark.parametrize("site,pattern,old,new,field", [
+    ("regista", r"/910012\?draw", '"recordsFiltered"', '"differentCount"', "recordsFiltered"),
+    ("emol", r"/registru-hcl/", "&quot;elements&quot;", "&quot;differentRows&quot;", "elements"),
+    ("emol", r"/registru-hcl/", "&quot;id&quot;", "&quot;differentID&quot;", "id"),
+])
+def test_page_and_record_required_fields(cli, capsys, site, pattern, old, new, field):
+    fixtures, name = (SITE, "records.json") if site == "regista" else (EMOL, "emol-hcl.html")
+    changed = (FIX / name).read_text().replace(old, new, 1)
+    assert cli("list", "--source", site, "--year", "2026", "--json", "--soft-drift",
+               route=[(pattern, changed.encode()), *fixtures]) == 4
+    error = envelope(capsys)["error"]
+    assert error["code"] == "drift" and field in error["message"]
+    assert "public page" in error["next_step"]
+    assert cli("list", "--source", site, "--year", "2026", "--json", "--fresh", route=fixtures) == 0
+    assert envelope(capsys)["data"]["count"] == 2
+
+
+def test_emol_document_variants(cli, capsys):
+    home = b'<a href="https://emol.ro/example-xx/documente-financiare/bugete/">Budgets</a>'
+    route = [(r"emol\.ro/example-xx/$", home),
+             (r"/documente-financiare/bugete/$", (FIX / "emol-documents.html").read_bytes()), *EMOL]
+    assert cli("list", "--json", "--source", "emol", "--register", "bugete", route=route) == 0
+    items = envelope(capsys)["data"]["items"]
+    assert [(row["id"], row["title"], row["date"]) for row in items] == [
+        ("1", "Budget notice (synthetic)", None), ("2", "Signed extract (synthetic)", "2026-01-02"),
+        ("3", "Supporting note (synthetic)", "2026-01-03"),
+    ]
+    assert items[0]["attachments"] == ["https://emol.ro/pluginfile.php/987654321/fixture-notice.pdf"]
+
+
+def test_regista_limit_stops_before_requesting_second_page(cli, capsys):
+    records = json.loads((FIX / "records.json").read_text())
+    records["recordsFiltered"] = 999
+    route = [(r"/910012\?draw.*&start=0&", json.dumps(records).encode()),
+             *(entry for entry in SITE if entry[0] != r"/910012\?draw")]
+    assert cli("list", "--limit", "1", "--json", route=route) == 0
+    result = envelope(capsys)
+    assert result["outcome"] == "truncated" and result["data"]["register_total"] is None
+    assert sum("?draw=" in url for url in cli.calls) == 1
