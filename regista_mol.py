@@ -37,7 +37,8 @@ ALIASES = {"decisions": "registrul-pentru-evidenta-hotararilor", "drafts": "regi
 EMOL_ALIASES = {"hcl": "registru-hcl", "phcl": "registru-phcl", "dp": "registru-dp", "pdp": "registru-pdp", "decisions": "registru-hcl",
                 "drafts": "registru-phcl", "dispositions": "registru-dp", "draft-dispositions": "registru-pdp", "statute": "statut"}
 DAY = re.compile(r"\d{4}(?:-\d{2}(?:-\d{2})?)?")  # --from/--to: a year, month or day prefix of an ISO date
-CHALLENGE_MARKERS = (b"Verifying your browser", b"/cdn-cgi/challenge-platform/", b"<title>Just a moment", b"captcha-delivery.com", b"g-recaptcha", b"h-captcha")
+CHALLENGE_MARKERS = (b"Verifying your browser", b"_cf_chl_opt", b"<title>Just a moment", b"captcha-delivery.com")  # only on a challenge page
+WIDGET_MARKERS = (b"/cdn-cgi/challenge-platform/", b"g-recaptcha", b"h-captcha")  # also on normal pages (Cloudflare's JS script, contact forms): count only with an error status
 SETTINGS = {False: "REGISTA_MOL_MUNICIPALITY", True: "REGISTA_MOL_EMOL_LOCALITY"}  # keyed by --source emol
 # These sources set a PHPSESSID / MoodleSession cookie but serve every public read without it: no session handling exists
 # on purpose. 401/403 therefore means the site refuses us (exit 5), not an expired session.
@@ -92,9 +93,11 @@ def wait_seconds(headers, default):
         return default
 
 
-def challenged(headers, content):
-    """A bot challenge is a block whatever the status code (Cloudflare header, Cloudflare/DataDome/captcha body)."""
-    return ((headers or {}).get("cf-mitigated") or "").lower() == "challenge" or any(m in content[:8192] for m in CHALLENGE_MARKERS)
+def challenged(headers, content, status=200):
+    """A bot challenge is a block whatever the status code (Cloudflare header or challenge-page marker; a widget marker only with an error status)."""
+    head = content[:8192]
+    return (((headers or {}).get("cf-mitigated") or "").lower() == "challenge" or any(m in head for m in CHALLENGE_MARKERS)
+            or (status >= 400 and any(m in head for m in WIDGET_MARKERS)))
 
 
 def config_file():
@@ -183,14 +186,14 @@ class Client:
                 with self.opener.open(Request(quote(url, safe=":/?&=%+,;@!$'()*~[]"), headers=headers, method="GET"), timeout=30) as response:
                     status = response.status
                     content = response.read()
-                    if challenged(response.headers, content):
+                    if challenged(response.headers, content, status):
                         raise halt(f"{url_parts.netloc} returned a browser challenge (HTTP {status})", response.headers)
                 break
             except HTTPError as error:
                 status = error.code
                 with error:
                     page = error.read()
-                if challenged(error.headers, page):  # before the 5xx branch: a challenge is never retried
+                if challenged(error.headers, page, status):  # before the 5xx branch: a challenge is never retried
                     raise halt(f"{url_parts.netloc} returned a browser challenge (HTTP {status})", error.headers) from error
                 if allow_missing and status in (404, 410):
                     content = b""

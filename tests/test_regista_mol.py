@@ -500,3 +500,11 @@ def test_expired_cooldown_lets_reads_through_again(cli, capsys, monkeypatch):
     monkeypatch.setattr(cli.mod.time, "time", lambda: now)
     assert cli("--json", "registers", "--fresh", route=SITE) == 0
     assert envelope(capsys)["ok"] is True
+
+
+def test_challenged_needs_a_challenge_marker_not_a_widget_word(cli):
+    page = b"<html><form><div class='g-recaptcha'></div><script src='/cdn-cgi/challenge-platform/scripts/jsd/main.js'></script></form></html>"
+    assert not cli.mod.challenged({}, page, 200)  # a normal page with a contact form and Cloudflare's JS script
+    assert cli.mod.challenged({}, page, 403)  # the same markers with an error status
+    assert cli.mod.challenged({}, b"<title>Just a moment...</title>", 200)
+    assert cli.mod.challenged({"cf-mitigated": "challenge"}, b"", 200)
