@@ -457,3 +457,46 @@ def test_regista_limit_stops_before_requesting_second_page(cli, capsys):
     result = envelope(capsys)
     assert result["outcome"] == "truncated" and result["data"]["register_total"] is None
     assert sum("?draw=" in url for url in cli.calls) == 1
+
+
+# Incident test (static eMOL pages): --year used to return a silent empty list.
+def test_static_document_with_year_is_exit_4_not_an_empty_list(cli, capsys):
+    home = b'<a href="https://emol.ro/example-xx/statut/">Statute</a>'
+    route = [(r"emol\.ro/example-xx/$", home), (r"/statut/$", b"<html><body>Statute text</body></html>"), *EMOL]
+    assert cli("list", "--json", "--source", "emol", "--register", "statut", "--year", "2026", route=route) == 4
+    error = envelope(capsys)["error"]
+    assert error["code"] == "year_not_supported" and "omit --year" in error["message"] + error["next_step"]
+
+
+# Chaos matrix: corrupt cooldown, unrecognised 200 pages, expired cooldown.
+def cooldowns(cli):
+    return list((cli.home / "cache").glob("*.cooldown.json"))
+
+
+@pytest.mark.parametrize("garbage", ["", "{not json", '"x"', "[]", '{"until": "soon"}'])
+def test_corrupt_cooldown_file_never_ends_ok(cli, capsys, garbage):
+    assert cli("--json", "registers", route=SITE) == 0  # creates the cache and reaches the host name
+    capsys.readouterr()
+    (cli.home / "cache").mkdir(exist_ok=True)
+    (cli.home / "cache" / "exampletown.regista.ro.cooldown.json").write_text(garbage)
+    cli.calls.clear()
+    code = cli("--json", "registers", "--fresh", route=SITE)
+    result = envelope(capsys)
+    assert code != 0 and result["ok"] is False and result["error"]["code"]
+
+
+@pytest.mark.parametrize("body", [b"", b"<html></html>", b"\x00\xff garbage", b'{"error":"login"}'])
+def test_200_without_register_page_is_not_ok(cli, capsys, body):
+    route = [(r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", body)]
+    assert cli("--json", "registers", route=route) != 0
+    assert envelope(capsys)["ok"] is False
+
+
+def test_expired_cooldown_lets_reads_through_again(cli, capsys, monkeypatch):
+    assert cli("--json", "registers", route=[(r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", 429)]) == 5
+    capsys.readouterr()
+    assert cooldowns(cli)
+    now = json.loads(cooldowns(cli)[0].read_text())["until"] + 1
+    monkeypatch.setattr(cli.mod.time, "time", lambda: now)
+    assert cli("--json", "registers", "--fresh", route=SITE) == 0
+    assert envelope(capsys)["ok"] is True
