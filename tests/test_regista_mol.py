@@ -11,7 +11,7 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FIX = ROOT / "tests" / "fixtures"
-COMMANDS = {"registers", "doctor", "list", "download", "selftest"}
+COMMANDS = {"registers", "doctor", "list", "download", "selftest", "forms", "reports", "report", "status"}
 SITE = [(r"/counter/", b"%PDF-1.4 synthetic"), (r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", (FIX / "home.html").read_bytes()),
         (r"/910012\?draw", (FIX / "records.json").read_bytes()), (r"/910012$", (FIX / "register.html").read_bytes())]
 EMOL = [(r"emol\.ro/robots\.txt$", b""), (r"emol\.ro/example-xx/$", (FIX / "emol-home.html").read_bytes()),
@@ -41,18 +41,19 @@ def cli(tmp_path, monkeypatch):
     mod = importlib.reload(importlib.import_module("regista_mol"))
     sys.path.remove(str(ROOT))
     monkeypatch.setattr(mod.time, "sleep", lambda s: None)
-    calls, routes = [], []
+    calls, routes, posts = [], [], []
 
     class Opener:
         def open(self, request, timeout=None):
-            assert request.get_method() == "GET"
             calls.append(request.full_url)
+            posts.append((request.full_url, request.data.decode()) if request.data else None)
             for pattern, reply in routes:
                 if re.search(pattern, request.full_url):
                     if isinstance(reply, int):
                         raise mod.HTTPError(request.full_url, reply, "err", {"Retry-After": "120"}, io.BytesIO(b""))
                     if isinstance(reply, Exception):
                         raise reply
+                    reply = reply(request) if callable(reply) else reply
                     return reply if isinstance(reply, Resp) else Resp(reply)
             raise AssertionError(f"unexpected request {request.full_url}")
     monkeypatch.setattr(mod, "build_opener", lambda *handlers: Opener())
@@ -62,7 +63,7 @@ def cli(tmp_path, monkeypatch):
         monkeypatch.setattr(sys, "argv", ["regista-mol", "--cache", str(tmp_path / "cache"), *argv])
         return mod.main()
 
-    run.calls, run.mod, run.home = calls, mod, tmp_path
+    run.calls, run.posts, run.mod, run.home = calls, posts, mod, tmp_path
     return run
 
 
@@ -523,3 +524,110 @@ def test_hints_aliases_and_fields(cli, capsys):
     assert cli("--json", "list", "--fields", "titel", route=SITE) == 2
     assert "Did you mean 'title'?" in envelope(capsys)["error"]["next_step"]
     assert cli("--json", "list", "--all", route=SITE) == 0 and envelope(capsys)["outcome"] == "ok"
+
+
+# ---- Regista pages beyond the gazette: forms, reports, report, status ------------------------------------------------------
+
+TOWN = "https://exampletown.regista.ro"
+ROBOTS = (r"/robots\.txt$", b"")
+
+
+def site(name, *, post=None, home=None):
+    """Route for one page; a POST to the same URL gets its own reply."""
+    body = (FIX / name).read_bytes()
+    return lambda request: Resp(post if post is not None and request.data else body)
+
+
+def test_forms_lists_every_form_without_register_discovery(cli, capsys):
+    assert cli("--json", "forms", route=[ROBOTS, (r"/formulare$", (FIX / "formulare.html").read_bytes())]) == 0
+    data = envelope(capsys)["data"]
+    assert data["count"] == 3 and [f["slug"] for f in data["forms"]] == ["trimite-orice-cerere", "cerere-permis", "cerere-certificat-fiscal"]
+    assert data["forms"][0]["category"] == "Solicitări generale" and data["forms"][0]["title"] == "Trimite cerere & altele"
+    assert data["forms"][2]["url"] == TOWN + "/formulare/taxe-si-impozite/cerere-certificat-fiscal/"
+    assert not any("monitorul-oficial-local" in c for c in cli.calls)  # no register discovery for a page that is not a register
+    assert cli("--json", "forms", "--query", "fiscal", "--fields", "slug", route=[ROBOTS, (r"/formulare$", (FIX / "formulare.html").read_bytes())]) == 0
+    assert envelope(capsys)["data"]["forms"] == [{"slug": "cerere-certificat-fiscal"}]
+
+
+def test_forms_reports_report_status_are_regista_only_and_reject_dates(cli, capsys):
+    for argv in (("forms",), ("reports",), ("report", "1"), ("status", "--name", "X", "--number", "1")):
+        assert cli("--json", "--source", "emol", *argv) == 2 and cli.calls == [], argv
+        assert "Regista only" in envelope(capsys)["error"]["message"]
+    assert cli("--json", "forms", "--from", "2026") == 2 and cli.calls == []
+    assert cli("--json", "report", "1", "--limit", "2") == 2 and cli.calls == []
+
+
+def test_reports_posts_the_filter_form_and_parses_rows(cli, capsys):
+    route = [ROBOTS, (r"/sesizari$", (FIX / "sesizari.html").read_bytes()), (r"/filter-petition$", (FIX / "reports.json").read_bytes())]
+    assert cli("--json", "reports", "--status", "declinat", "--type", "alta", route=route) == 0
+    env = envelope(capsys)
+    url, body = cli.posts[-1]
+    assert url == TOWN + "/filter-petition"
+    from urllib.parse import parse_qs
+    form = parse_qs(parse_qs(body)["form"][0])
+    assert parse_qs(body)["project"] == ["4242"]
+    assert form["petition_type_filter[petitionType][]"] == ["12"] and form["petition_type_filter[petitionStatus]"] == ["6"]
+    assert form["petition_type_filter[_token]"] == ["TOKENREPORTS123"] and form["petition_type_filter[fromDate]"] == ["01.01.2020"]
+    first = env["data"]["reports"][0]
+    assert (first["id"], first["date"], first["type"], first["status"], first["lat"]) == ("501", "2026-03-02", "Parcări neregulamentare", "În lucru", "45.1000")
+    assert env["data"]["total"] == 2 and [r["id"] for r in env["data"]["reports"]] == ["501", "502"]  # newest first
+    assert {t["id"] for t in env["data"]["types"]} == {"1", "2", "12"} and env["data"]["statuses"][0] == {"id": "1", "name": "Nouă"}
+    assert cli("--json", "reports", "--from", "2026-01", "--fields", "id", route=route) == 0  # a live second run: the form is never cached
+    assert envelope(capsys)["data"]["reports"] == [{"id": "501"}]
+    form = parse_qs(parse_qs(cli.posts[-1][1])["form"][0], keep_blank_values=True)
+    assert form["petition_type_filter[petitionType][]"] == ["1", "2", "12"] and form["petition_type_filter[petitionStatus]"] == [""]  # all types, any status
+
+
+def test_reports_ambiguous_type_lists_the_choices(cli, capsys):
+    assert cli("--json", "reports", "--type", "parc", route=[ROBOTS, (r"/sesizari$", (FIX / "sesizari.html").read_bytes())]) == 2
+    err = envelope(capsys)["error"]
+    assert "matches 2" in err["message"] and "1=Parcări neregulamentare" in err["message"] and "2=Parcări publice" in err["message"]
+    assert not any(cli.posts)  # nothing was posted
+
+
+def test_report_card_and_missing_report(cli, capsys):
+    route = [ROBOTS, (r"/sesizari$", (FIX / "sesizari.html").read_bytes()), (r"/info-window-data$", (FIX / "report-card.json").read_bytes())]
+    assert cli("--json", "report", "501", route=route) == 0
+    card = envelope(capsys)["data"]["report"]
+    assert card["type"] == "Parcări neregulamentare" and card["added"] == "02.03.2026" and card["status"] == "În lucru"
+    assert card["description"] == "Groapa fictivă. Mulțumesc" and card["answer"] == "Am preluat sesizarea. Cu stimă"
+    assert cli.posts[-1] == (TOWN + "/info-window-data", "petition=501&saasInstance=4242")
+    assert cli("--json", "report", "999", route=[ROBOTS, (r"/sesizari$", (FIX / "sesizari.html").read_bytes()), (r"/info-window-data$", b'""')]) == 4
+    assert envelope(capsys)["outcome"] == "not_found"
+    assert cli("--json", "report", "../x") == 2
+
+
+@pytest.mark.parametrize("reply,state,due", [({"status": 0}, "not_found", None), ({"status": 1, "registration_number": "7", "registration_year": 2026, "solve_date": "30.12.2026"}, "in_progress", "30.12.2026"),
+                                              ({"status": 2, "registration_number": "7", "registration_year": 2026}, "solved", None)])
+def test_status_posts_the_form_and_maps_the_answer(cli, capsys, reply, state, due):
+    route = [ROBOTS, (r"/$", site("home-status.html", post=json.dumps(reply).encode()))]
+    assert cli("--json", "status", "--name", "Nume Fictiv", "--number", "7", "--registry", "test", route=route) == 0
+    env = envelope(capsys)
+    from urllib.parse import parse_qs
+    sent = parse_qs(cli.posts[-1][1])
+    assert sent == {"form[documentType][documentCounter]": ["222"], "form[documentType][lastName]": ["Nume Fictiv"], "form[documentType][documentNumber]": ["7"],
+                    "form[documentType][documentYear]": ["2026"], "form[_token]": ["TOKENSTATUS456"]}
+    data = env["data"]
+    assert (data["status"], data["answer_due"], data["registry"]["name"]) == (state, due, "Registrul de test") and "Nume Fictiv" not in json.dumps(data)
+    assert env["outcome"] == ("not_found" if state == "not_found" else "ok")
+
+
+def test_status_validation_page_is_a_usage_error_and_year_is_checked(cli, capsys):
+    route = [ROBOTS, (r"/$", site("home-status.html", post=(FIX / "status-invalid.html").read_bytes()))]
+    assert cli("--json", "status", "--name", "X", "--number", "12345678", route=route) == 2
+    err = envelope(capsys)["error"]
+    assert err["code"] == "usage" and "cel mult 6 caractere" in err["message"]
+    assert cli("--json", "status", "--name", "X", "--number", "1", "--year", "1999", route=route) == 2
+    assert "2026, 2025" in envelope(capsys)["error"]["message"]
+    assert cli("--json", "status", "--name", "X", "--number", "1", "--registry", "nonesuch", route=route) == 2
+    assert "111=Registratură generală" in envelope(capsys)["error"]["message"]
+
+
+def test_old_register_page_is_read_with_the_same_layout_reader(cli, capsys):
+    route = [(r"/910012/old\?draw", (FIX / "records.json").read_bytes()), (r"/910012/old$", (FIX / "register.html").read_bytes()), *SITE]
+    assert cli("--json", "list", "--old", "--limit", "1", route=route) == 0
+    env = envelope(capsys)
+    assert env["data"]["register"]["url"].endswith("/910012/old") and env["data"]["items"][0]["source_url"].endswith("/910012/old")
+    assert any(call.endswith("/910012/old") for call in cli.calls) and not any(call.endswith("/910012") for call in cli.calls)
+    assert cli("--json", "--source", "emol", "list", "--old") == 2
+    assert "Regista only" in envelope(capsys)["error"]["message"]

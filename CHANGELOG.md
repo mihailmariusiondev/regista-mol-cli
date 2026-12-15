@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add the Regista pages beyond the gazette: `forms`, `reports`, `report` and `status` (one-run CSRF cookie; POST support in the fetcher). Add `docs/COVERAGE.md`.
 - Generate the command inventory from CLI help and add an example configuration.
 - Use fictional record titles, parties, identifiers and attachment paths in fixtures.
 

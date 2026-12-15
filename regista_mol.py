@@ -20,9 +20,10 @@ import tempfile
 import time
 import unicodedata
 import zipfile
+from http.cookiejar import CookieJar
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 from urllib.robotparser import RobotFileParser
 from zoneinfo import ZoneInfo
 
@@ -42,8 +43,9 @@ DAY = re.compile(r"\d{4}(?:-\d{2}(?:-\d{2})?)?")  # --from/--to: a year, month o
 CHALLENGE_MARKERS = (b"Verifying your browser", b"_cf_chl_opt", b"<title>Just a moment", b"captcha-delivery.com")  # only on a challenge page
 WIDGET_MARKERS = (b"/cdn-cgi/challenge-platform/", b"g-recaptcha", b"h-captcha")  # also on normal pages (Cloudflare's JS script, contact forms): count only with an error status
 SETTINGS = {False: "REGISTA_MOL_MUNICIPALITY", True: "REGISTA_MOL_EMOL_LOCALITY"}  # keyed by --source emol
-# These sources set a PHPSESSID / MoodleSession cookie but serve every public read without it: no session handling exists
-# on purpose. 401/403 therefore means the site refuses us (exit 5), not an expired session.
+# These sources set a PHPSESSID / MoodleSession cookie but serve every register read without it. The cookie jar below exists for the
+# Regista forms that check a CSRF token against the session (request status, report filters): it lives for one run and is never saved.
+# 401/403 therefore means the site refuses us (exit 5), not an expired session.
 
 
 class Failure(Exception):
@@ -53,7 +55,9 @@ class Failure(Exception):
         self.kind = kind or {1: "error", 2: "usage", 4: "upstream", 5: "blocked"}.get(code, "error")
 
 
-LIMIT = 100  # default row cap of `list`
+LIMIT = 100  # default row cap of `list`, `forms` and `reports`
+LISTING = ("list", "forms", "reports")
+EXTRA = ("forms", "reports", "report", "status")  # Regista pages beyond the gazette registers: they need no register discovery
 NEXT = {"usage": "run `regista-mol --help` or `regista-mol <command> --help`",
         "no_municipality": "pass --municipality TOWN, or set REGISTA_MOL_MUNICIPALITY (Regista subdomain) / REGISTA_MOL_EMOL_LOCALITY (eMOL locality code) in the environment or in ${XDG_CONFIG_HOME:-~/.config}/regista-mol/config",
         "blocked": "stop: the site refused or throttled. Do not retry before the cool-down in `regista-mol doctor --json` (same cache, cooldowns) ends",
@@ -137,7 +141,7 @@ class Client:
         self.attempts = attempts  # doctor --live uses 1: exactly one request
         self.cache = cache
         self.max_age = max_age
-        self.opener = build_opener(NoRedirect())
+        self.opener = build_opener(NoRedirect(), HTTPCookieProcessor(CookieJar()))
         self.responses = []
         self.command = "doctor"
         self.warnings = []
@@ -149,20 +153,22 @@ class Client:
         self.policy.parse(robots.decode("utf-8", errors="replace").splitlines())
         self.delay = self.policy.crawl_delay(AGENT) or 0
 
-    def fetch(self, url, *, xhr=False, allow_missing=False):
+    def fetch(self, url, *, xhr=False, allow_missing=False, data=None, cache=True):
+        """GET, or POST of the form `data` (urlencoded); cache=False always asks the site (a CSRF page or a live status)."""
         url_parts = urlsplit(url)
         if (url_parts.scheme, url_parts.netloc) != ("https", urlsplit(self.origin).netloc):
             raise Failure(4, "URL is outside the municipal site")
         if not allow_missing and not self.policy.can_fetch(AGENT, url):
             raise Failure(5, f"robots.txt disallows {url}", next_step="use the public website manually; robots.txt disallows this automated read")
-        key = hashlib.sha256((str(xhr) + url).encode()).hexdigest()
+        body = urlencode(data).encode() if data else None
+        key = hashlib.sha256((str(xhr) + url + (body or b"").decode()).encode()).hexdigest()
         index = self.cache / (key + ".json")
         cooldown = self.cache / (url_parts.netloc + ".cooldown.json")
         if cooldown.exists():  # read under the cache lock, before cache hits
             until = json.loads(cooldown.read_text())
             if until["until"] > time.time():
                 raise Failure(5, f"{url_parts.netloc} is cooling down until {until['until_utc']} ({until['reason']})")
-        if index.exists() and self.max_age > 0:
+        if cache and index.exists() and self.max_age > 0:
             entry = json.loads(index.read_text())
             raw = self.cache / entry["body"]
             if raw.exists() and time.time() - index.stat().st_mtime <= self.max_age:
@@ -173,6 +179,8 @@ class Client:
         headers = {"User-Agent": AGENT}
         if xhr:
             headers.update({"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"})
+        if body:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
         clock = self.cache / (url_parts.netloc + ".clock")
 
         def halt(message, headers=None, default=6 * 3600):
@@ -186,7 +194,7 @@ class Client:
             time.sleep(max(0, previous + wait - time.time()))
             save(clock, str(time.time()).encode())
             try:
-                with self.opener.open(Request(quote(url, safe=":/?&=%+,;@!$'()*~[]"), headers=headers, method="GET"), timeout=30) as response:
+                with self.opener.open(Request(quote(url, safe=":/?&=%+,;@!$'()*~[]"), data=body, headers=headers, method="POST" if body else "GET"), timeout=30) as response:
                     status = response.status
                     content = response.read()
                     if challenged(response.headers, content, status):
@@ -217,7 +225,8 @@ class Client:
             save(raw, content)
         entry = {"url": url, "utc": datetime.now(timezone.utc).isoformat(),
                  "status": status, "sha256": digest, "body": raw.name}
-        save(index, json.dumps(entry).encode())
+        if cache:
+            save(index, json.dumps(entry).encode())
         self.responses.append({**entry, "raw": str(raw), "cached": False})
         return content
 
@@ -337,6 +346,114 @@ class Regista(Client):
         if kind:
             out["type"] = kind
         return out
+
+
+    # ---- site pages beyond the official gazette: e-forms catalogue, public reports map, request status ------------
+
+    def options(self, page, select_id):
+        m = re.search(rf'<select[^>]*id="{select_id}".*?</select>', page, re.S)
+        if not m:
+            self.drift(select_id, "select not found")
+        return [{"id": v, "name": clean(label)} for v, label in re.findall(r'<option[^>]*value="([^"]*)"[^>]*>(.*?)</option>', m[0], re.S) if v != ""]
+
+    def choose(self, values, wanted, flag):
+        """One catalogue entry from an id or a (accent-insensitive) name fragment; several or none is a usage error that lists them."""
+        hits = [v for v in values if wanted == v["id"] or normalized(wanted) == normalized(v["name"])] or [v for v in values if normalized(wanted) in normalized(v["name"])]
+        if len(hits) != 1:
+            raise Failure(2, f"{flag} {wanted!r} matches {len(hits)}: " + ", ".join(f"{v['id']}={v['name']}" for v in (hits or values)))
+        return hits[0]
+
+    def forms(self):
+        url = self.origin + "/formulare"
+        page = self.fetch(url).decode()
+        seen = {"source_url": url, "retrieved_utc": self.responses[-1]["utc"]}
+        rows = []
+        for block in re.findall(r'<li class="col-lg-6">(.*?)</li>', page, re.S):
+            category = re.search(r"<h3>(.*?)</h3>", block, re.S)
+            for href, title in re.findall(r'<a class="colored-link" href="([^"]+)">\s*<span>(.*?)</span>', block, re.S):
+                path = unescape(href)
+                rows.append({"category": clean(category[1]) if category else None, "title": clean(title), "slug": path.strip("/").rsplit("/", 1)[-1],
+                             "url": urljoin(url, path), **seen})
+        if not rows:
+            self.drift("forms", "no form links on the page")
+        return rows
+
+    def report_form(self):
+        url = self.origin + "/sesizari"
+        page = self.fetch(url, cache=False).decode()  # the filter form carries a CSRF token bound to this run's cookie
+        token, project = re.search(r'name="petition_type_filter\[_token\]"[^>]*value="([^"]+)"', page), re.search(r"let project = (\d+);", page)
+        dates = [re.search(rf'id="petition_type_filter_{n}"[^>]*value="([^"]*)"', page) for n in ("fromDate", "toDate")]
+        if not (token and project and all(dates)):
+            self.drift("sesizari", "filter form, token or project id not found")
+        return {"url": url, "token": token[1], "project": project[1], "dates": [d[1] for d in dates],
+                "types": self.options(page, "petition_type_filter_petitionType"), "statuses": self.options(page, "petition_type_filter_petitionStatus")}
+
+    def reports(self, kind, status):
+        form = self.report_form()
+        types = [self.choose(form["types"], kind, "--type")] if kind else form["types"]
+        state = self.choose(form["statuses"], status, "--status") if status else None
+        serialized = urlencode([("petition_type_filter[petitionType][]", t["id"]) for t in types] + [
+            ("petition_type_filter[petitionStatus]", state["id"] if state else ""), ("petition_type_filter[fromDate]", form["dates"][0]),
+            ("petition_type_filter[toDate]", form["dates"][1]), ("petition_type_filter[_token]", form["token"])])
+        body = self.fetch(self.origin + "/filter-petition", xhr=True, data={"form": serialized, "project": form["project"]}, cache=False)
+        try:
+            payload = json.loads(body)["response"]
+            names = {v["id"]: v["name"] for v in form["types"]}, {v["id"]: v["name"] for v in form["statuses"]}
+            rows = []
+            for r in payload:
+                where = json.loads(r["coordinates"]) if r.get("coordinates") else {}
+                rows.append({"id": str(r["id"]), "date": r["createdAt"]["date"][:10], "type": names[0].get(str(r["type"])), "type_id": str(r["type"]),
+                             "status": names[1].get(str(r["status"])), "status_id": str(r["status"]), "lat": where.get("lat"), "lng": where.get("lng"),
+                             "description": clean(r.get("description"))})
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            self.drift("filter-petition", f"unexpected response ({type(error).__name__})")
+        seen = {"source_url": form["url"], "retrieved_utc": self.responses[-1]["utc"]}
+        return [{**row, **seen} for row in sorted(rows, key=lambda r: (r["date"], int(r["id"])), reverse=True)], form
+
+    def report(self, report_id):
+        if not re.fullmatch(r"\d{1,9}", report_id):
+            raise Failure(2, f"invalid report id {report_id!r}, expected digits (see `reports`)")
+        url = self.origin + "/sesizari"
+        project = re.search(r"let project = (\d+);", self.fetch(url).decode())
+        if not project:
+            self.drift("sesizari", "project id not found")
+        raw = self.fetch(self.origin + "/info-window-data", xhr=True, data={"petition": report_id, "saasInstance": project[1]})
+        try:
+            card = json.loads(raw)
+        except ValueError:
+            self.drift("info-window-data", "expected a JSON string")
+        if not isinstance(card, str) or "map-tooltip" not in card:
+            raise Failure(4, f"report {report_id} is not on the public map", "not_found", next_step="list the reports with `regista-mol reports`")
+        parts = {clean(label).rstrip(":").split()[0].casefold(): clean(value) for label, value in re.findall(r"<label>(.*?)</label>(.*?)</div>", card, re.S)}
+        head = re.search(r'map-tooltip-header[^>]*>(.*?)</div>', card, re.S)
+        return {"id": report_id, "type": clean(head[1]) if head else None, "added": next((v for k, v in parts.items() if k.startswith("adaug")), None),
+                "status": next((v for k, v in parts.items() if k.startswith("stare")), None), "description": parts.get("descriere"),
+                "answer": next((v for k, v in parts.items() if k.startswith("r")), None), "source_url": url, "retrieved_utc": self.responses[-1]["utc"]}
+
+    def status(self, registry, name, number, year):
+        url = self.origin + "/"
+        page = self.fetch(url, cache=False).decode()  # token and cookie of this run
+        token = re.search(r'name="form\[_token\]"[^>]*value="([^"]+)"', page)
+        registries, years = self.options(page, "form_documentType_documentCounter"), self.options(page, "form_documentType_documentYear")
+        if not token:
+            self.drift("home", "status form token not found")
+        chosen = self.choose(registries, registry, "--registry") if registry else registries[0]
+        year = str(year) if year else years[0]["id"]
+        if year not in {y["id"] for y in years}:
+            raise Failure(2, f"--year {year} is not offered by this town: " + ", ".join(y["id"] for y in years))
+        body = self.fetch(url, xhr=True, cache=False, data={"form[documentType][documentCounter]": chosen["id"], "form[documentType][lastName]": name,
+                                                            "form[documentType][documentNumber]": number, "form[documentType][documentYear]": year, "form[_token]": token[1]})
+        try:
+            answer = json.loads(body)
+            state = {0: "not_found", 1: "in_progress", 2: "solved"}[int(answer["status"])]
+        except (ValueError, KeyError, TypeError):
+            errors = [clean(m) for m in re.findall(r'class="form-error-message">(.*?)</span>', body.decode(errors="replace"), re.S)]
+            if errors:  # the form came back with its own validation messages (HTML instead of JSON)
+                raise Failure(2, "the town's form rejected the input: " + "; ".join(dict.fromkeys(errors)), next_step="fix the --name/--number/--year value named in the message")
+            self.drift("status", "expected a JSON status 0, 1 or 2")
+        return {"registry": chosen, "number": number, "year": year, "status": state, "registration_number": answer.get("registration_number"),
+                "registration_year": answer.get("registration_year"), "answer_due": answer.get("solve_date") if state == "in_progress" else None,
+                "registries": registries, "source_url": url, "retrieved_utc": self.responses[-1]["utc"]}
 
 
 class Emol(Client):
@@ -659,6 +776,30 @@ def selftest(options, town, cache):
     return results
 
 
+def site_command(client, options):
+    """forms, reports, report, status: (data, outcome, note). Same row-cap and --fields rules as `list`."""
+    if options.command == "report":
+        return {"report": client.report(options.id)}, None, None
+    if options.command == "status":
+        found = client.status(options.registry, options.name, options.number, options.year)
+        return found, "not_found" if found["status"] == "not_found" else None, "no request matches this registry, name, number and year" if found["status"] == "not_found" else None
+    if options.command == "forms":
+        rows = client.forms()
+        query = normalized(options.query or "")
+        rows = [r for r in rows if query in normalized(f"{r['category']} {r['title']}")]
+        key, total = "forms", None
+    else:
+        rows, form = client.reports(options.type, options.status)
+        query = normalized(options.query or "")
+        rows = [r for r in rows if query in normalized(f"{r['type']} {r['description']}") and (not (options.date_from or options.date_to) or in_range(r["date"], options.date_from, options.date_to))]
+        key, total = "reports", {"types": form["types"], "statuses": form["statuses"]}
+    cut = options.limit is not None and len(rows) > options.limit
+    items = rows[:options.limit]
+    items = project(items, options.fields) if options.fields else items
+    data = {"count": len(items), "total": len(rows), key: items, **(total or {})}
+    return data, "truncated" if cut else "ok" if items else "empty", f"--limit {options.limit}: more rows exist" if cut else None
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     ARGV[:] = argv
@@ -679,7 +820,9 @@ def main(argv=None):
                            "drafts (draft decisions), dispositions (mayor's), draft-dispositions, statute; regista also: financial (documents and financial "
                            "information), minutes (council meeting minutes), marriages, notices (other public notices); emol also: hcl, phcl, dp, pdp. "
                            "Anything else (refusals, proposals, eMOL finance listings and notice categories): run `registers` first and pass its ID")
-    pick.add_argument("--year", type=int, help="restrict to one year (emol without it: every listed year; a static document has none: exit 4)")
+    pick.add_argument("--old", action="store_true", help="Regista only: the register's legacy page (/old), which keeps older records (rows may lack attachments)")
+    years = Parser(add_help=False, argument_default=argparse.SUPPRESS)
+    years.add_argument("--year", type=int, help="restrict to one year (emol without it: every listed year; a static document has none: exit 4); status: the year of the request (default the latest)")
     filters = Parser(add_help=False, argument_default=argparse.SUPPRESS)
     filters.add_argument("--query", help="case- and accent-insensitive title or number")
     filters.add_argument("--from", dest="date_from", metavar="DATE", help="records dated on or after DATE (YYYY, YYYY-MM or YYYY-MM-DD); rows without a date drop out")
@@ -687,7 +830,7 @@ def main(argv=None):
     filters.add_argument("--limit", "--amount", "--count", "--max", type=int, help=f"keep at most N (>= 1) items (default {LIMIT}, none with --all); without --query/--from/--to paging stops once N rows are in (outcome truncated)")
     filters.add_argument("--all", "--all-pages", action="store_true", help="no row cap")
     filters.add_argument("--fields", type=fields, metavar="A,B", help="keep only these keys of each item (for example id,number,title)")
-    parser = Parser(description=__doc__, parents=[common, pick, filters], epilog="Choose a command. To search records, use list --query TEXT. Global options (--json, --source, --municipality, --cache, --max-age, --fresh) work before or after the command; so do list/download options (--register, --year, --query, --from, --to, --limit).")
+    parser = Parser(description=__doc__, parents=[common, pick, years, filters], epilog="Choose a command. To search records, use list --query TEXT. Global options (--json, --source, --municipality, --cache, --max-age, --fresh) work before or after the command; so do list/download options (--register, --year, --query, --from, --to, --limit).")
     ROOT[:] = [parser]
     commands = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
     commands.add_parser("registers", parents=[common], help="registers the municipality publishes (id, section, title)")
@@ -697,18 +840,28 @@ def main(argv=None):
     check.add_argument("--live", action="store_true", help="exercise public reads using discovered register and record IDs")
     for name, help_text in (("list", "list and filter public records (by text, date range or month)"),
                             ("download", "save one record's PDF or ZIP attachment")):
-        command = commands.add_parser(name, parents=[common, pick] + ([filters] if name == "list" else []), help=help_text)
+        command = commands.add_parser(name, parents=[common, pick, years] + ([filters] if name == "list" else []), help=help_text)
         if name != "list":
             command.add_argument("id", help="native record ID from list")
             command.add_argument("--annexes", action="store_true", help="eMOL hcl only: download the record's annex ZIP. Use --year when the decision year is known.")
             command.add_argument("--attachment", type=int, default=1, help="1-based attachment when a record has several")
             command.add_argument("--out", required=True, type=Path, help="new output file")
+    commands.add_parser("forms", parents=[common, filters], help="Regista only: the town's electronic forms (category, title, URL); the forms themselves need an account")
+    rep_cmd = commands.add_parser("reports", parents=[common, filters], help="Regista only: the public map of citizen reports (sesizari): type, status, date, place, text")
+    rep_cmd.add_argument("--type", help="report type: id or name fragment (the types are listed in the error of a wrong value)")
+    rep_cmd.add_argument("--status", help="report status: id or name fragment (new, in progress, solved, partly solved, declined, insufficient information)")
+    one = commands.add_parser("report", parents=[common], help="Regista only: one report from the public map, with the town's answer")
+    one.add_argument("id", help="report id from `reports`")
+    state = commands.add_parser("status", parents=[common, years], help="Regista only: check the status of a request you filed (registry, applicant name, number, year)")
+    state.add_argument("--name", required=True, help="applicant name as written on the request")
+    state.add_argument("--number", required=True, help="request number")
+    state.add_argument("--registry", help="registry: id or name fragment (default the general registry; a wrong value lists them)")
     client = None
     try:
         # a namespace instead of set_defaults: set_defaults would rewrite the parent actions shared with the commands
         options = parser.parse_args(argv, namespace=argparse.Namespace(
             json=False, source="regista", municipality=None, max_age=86400, fresh=False,
-            register=None, year=None, query=None, limit=None, date_from=None, date_to=None, all=False, fields=None,
+            register=None, old=False, year=None, type=None, status=None, query=None, limit=None, date_from=None, date_to=None, all=False, fields=None,
             cache=Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "regista-mol"))
         machine = machine or options.json
         if options.fresh:
@@ -723,11 +876,16 @@ def main(argv=None):
             raise Failure(2, "max-age must be nonnegative and year must be 1900–9999")
         if options.limit is not None and options.limit < 1:
             raise Failure(2, "--limit must be >= 1")
-        if options.command == "list" and options.limit is None and not options.all:
+        if options.command in LISTING and options.limit is None and not options.all:
             options.limit = LIMIT
         dated = options.date_from or options.date_to
-        if options.command != "list" and (options.query or options.limit or dated or options.all or options.fields) or options.command not in ("list", "download") and options.register:
-            raise Failure(2, f"{options.command} takes no --register/--query/--limit/--from/--to")
+        if (options.command not in LISTING and (options.query or options.limit or dated or options.all or options.fields)
+                or options.command == "forms" and dated or options.command not in ("list", "download") and options.register):
+            raise Failure(2, f"{options.command} takes no --register" + ("" if options.command in LISTING else "/--query/--limit/--from/--to") + (" or --from/--to" if options.command == "forms" else ""))
+        if options.old and emol:
+            raise Failure(2, "--old exists on Regista only (drop --source emol)")
+        if options.command in EXTRA and emol:
+            raise Failure(2, f"{options.command} exists on Regista only (drop --source emol)")
         if any(d and not DAY.fullmatch(d) for d in (options.date_from, options.date_to)):
             raise Failure(2, "--from/--to take YYYY, YYYY-MM or YYYY-MM-DD")
         if options.year is None and options.date_from and options.date_to and options.date_from[:4] == options.date_to[:4]:
@@ -758,12 +916,16 @@ def main(argv=None):
             fcntl.flock(lock, fcntl.LOCK_EX)
             client = Emol(town, cache, options.max_age) if emol else Regista(f"https://{town}.regista.ro", cache, options.max_age)
             client.command = options.command
-            registers = client.registers()
+            registers = None if options.command in EXTRA else client.registers()
             if options.command == "registers":
                 data = {"count": len(registers), "registers": registers}
+            elif options.command in EXTRA:
+                data, outcome, note = site_command(client, options)
             else:
                 default = "hcl" if emol else "decisions"
                 register = client.pick(registers, options.register or default, EMOL_ALIASES if emol else ALIASES)
+                if options.old:  # Regista keeps older records on the register's /old page; same table layout reader
+                    register = {**register, "url": register["url"] + "/old"}
                 if getattr(options, "annexes", False) and register["id"] != "registru-hcl":
                     raise Failure(2, "--annexes works on the hcl register only")
                 rows = client.records(register, options.year, None if options.command != "list" or options.query or dated else options.limit)

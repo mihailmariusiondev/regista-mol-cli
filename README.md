@@ -1,6 +1,6 @@
 # Municipal Official Gazette CLI (Regista and eMOL)
 
-Read municipal decisions, dispositions and notices from the two platforms that publish Romania's Monitorul Oficial Local for towns: Regista (`<town>.regista.ro`) and eMOL (`emol.ro/<town>-<county code>`). Livezi (Regista, `livezi`) and Dej (eMOL, `dej-cj`) were verified live on 29/11/2026; the code is the same for every town on each platform.
+Read municipal decisions, dispositions and notices (and, on Regista towns, the public reports map, the e-forms catalogue and the request status check) from the two platforms that publish Romania's Monitorul Oficial Local for towns: Regista (`<town>.regista.ro`) and eMOL (`emol.ro/<town>-<county code>`). Livezi (Regista, `livezi`) and Dej (eMOL, `dej-cj`) were verified live on 29/11/2026; the code is the same for every town on each platform.
 
 ## Install
 
@@ -22,12 +22,16 @@ Unofficial client, not affiliated with Regista, eMOL or any town hall. Keep requ
 <!-- command-inventory:start -->
 | Command | Purpose | Flags |
 | --- | --- | --- |
-| `regista-mol` | Read published municipal decisions, dispositions and notices from Regista | `--help`, `--json`, `--source`, `--municipality`, `--cache`, `--max-age`, `--fresh`, `--soft-drift`, `--register`, `--kind`, `--year`, `--query`, `--from`, `--to`, `--limit` |
+| `regista-mol` | Read published municipal decisions, dispositions and notices from Regista | `--help`, `--json`, `--source`, `--municipality`, `--cache`, `--max-age`, `--fresh`, `--soft-drift`, `--register`, `--kind`, `--old`, `--year`, `--query`, `--from`, `--to`, `--limit`, `--amount`, `--count`, `--max`, `--all`, `--all-pages`, `--fields` |
 | `regista-mol registers` | registers the municipality publishes (id, section, title) | `--help`, `--json`, `--source`, `--municipality`, `--cache`, `--max-age`, `--fresh`, `--soft-drift` |
 | `regista-mol doctor` | offline state report: cache, robots.txt, request clocks (no network unless --live) | `--help`, `--json`, `--source`, `--municipality`, `--cache`, `--max-age`, `--fresh`, `--soft-drift`, `--live` |
 | `regista-mol selftest` | verify local diagnostics and optionally every live read | `--help`, `--json`, `--source`, `--municipality`, `--cache`, `--max-age`, `--fresh`, `--soft-drift`, `--live` |
-| `regista-mol list` | list and filter public records (by text, date range or month) | `--help`, `--json`, `--source`, `--municipality`, `--cache`, `--max-age`, `--fresh`, `--soft-drift`, `--register`, `--kind`, `--year`, `--query`, `--from`, `--to`, `--limit` |
-| `regista-mol download` | save one record's PDF or ZIP attachment | `--help`, `--json`, `--source`, `--municipality`, `--cache`, `--max-age`, `--fresh`, `--soft-drift`, `--register`, `--kind`, `--year`, `--annexes`, `--attachment`, `--out` |
+| `regista-mol list` | list and filter public records (by text, date range or month) | `--help`, `--json`, `--source`, `--municipality`, `--cache`, `--max-age`, `--fresh`, `--soft-drift`, `--register`, `--kind`, `--old`, `--year`, `--query`, `--from`, `--to`, `--limit`, `--amount`, `--count`, `--max`, `--all`, `--all-pages`, `--fields` |
+| `regista-mol download` | save one record's PDF or ZIP attachment | `--help`, `--json`, `--source`, `--municipality`, `--cache`, `--max-age`, `--fresh`, `--soft-drift`, `--register`, `--kind`, `--old`, `--year`, `--annexes`, `--attachment`, `--out` |
+| `regista-mol forms` | Regista only: the town's electronic forms (category, title, URL); the forms themselves need an account | `--help`, `--json`, `--source`, `--municipality`, `--cache`, `--max-age`, `--fresh`, `--soft-drift`, `--query`, `--from`, `--to`, `--limit`, `--amount`, `--count`, `--max`, `--all`, `--all-pages`, `--fields` |
+| `regista-mol reports` | Regista only: the public map of citizen reports (sesizari): type, status, date, place, text | `--help`, `--json`, `--source`, `--municipality`, `--cache`, `--max-age`, `--fresh`, `--soft-drift`, `--query`, `--from`, `--to`, `--limit`, `--amount`, `--count`, `--max`, `--all`, `--all-pages`, `--fields`, `--type`, `--status` |
+| `regista-mol report` | Regista only: one report from the public map, with the town's answer | `--help`, `--json`, `--source`, `--municipality`, `--cache`, `--max-age`, `--fresh`, `--soft-drift` |
+| `regista-mol status` | Regista only: check the status of a request you filed (registry, applicant name, number, year) | `--help`, `--json`, `--source`, `--municipality`, `--cache`, `--max-age`, `--fresh`, `--soft-drift`, `--year`, `--name`, `--number`, `--registry` |
 <!-- command-inventory:end -->
 
 ## Examples
@@ -44,6 +48,10 @@ Unofficial client, not affiliated with Regista, eMOL or any town hall. Keep requ
 ./regista-mol --source emol --municipality dej-cj list --register phcl --json
 ./regista-mol --source emol --municipality dej-cj download ID --year 2026 --annexes --out anexe.zip --json  # annex ZIP
 ./regista-mol --municipality livezi list --year 2026 --limit 5 --json  # bounded: paging stops once 5 rows are in
+./regista-mol --municipality livezi forms --query fiscal --json       # Regista: the town's e-forms (the forms need an account)
+./regista-mol --municipality livezi reports --status "in lucru" --from 2025 --json   # Regista: the public map of citizen reports (sesizari)
+./regista-mol --municipality livezi report "$REPORT_ID" --json                # one report with its text and the town's answer
+./regista-mol --municipality livezi status --name "$APPLICANT" --number "$NUMBER" --year 2026 --json   # status of a request you filed
 ./regista-mol selftest --municipality livezi --live                # discover IDs and exercise all public reads
 ./regista-mol doctor [--live] --json                               # offline state report; --live = exactly one robots.txt GET (no retry, no redirect)
 ```
@@ -79,6 +87,8 @@ Regista (all registers found on the town's `/monitorul-oficial-local` page, 17 o
 
 An eMOL town ([Dej](https://emol.ro/dej-cj/) checked) exposes 91 discoverable sections through the CLI. These include the four decision and disposition registers (`hcl`, `phcl`, `dp`, `pdp`), two public input registers, eight finance listings, statute and two procedural regulations, five direct public-notice listings and 69 notice categories. Use the ID or a unique slug fragment from `registers`. The core registers and public input registers support a year selector via GET. The other document routes show the year served in the anonymous page. If the site ignores an explicitly requested year, the command returns exit 4 with the actual year. Finance and other-document pages expose only their current year through anonymous GET. Requests for unavailable years return exit 4. The CLI follows public attachment URLs embedded in register rows.
 
+`--old` (Regista) reads the register's legacy page `/old`, where a town keeps records from before its current register (same columns reader; rows may carry no attachment links). `forms`, `reports`, `report` and `status` are Regista-only (exit 2 with `--source emol`). `forms` lists the town's electronic forms (category, title, URL, `--query`, `--limit`); opening a form needs an account, so the CLI stops at the catalogue. `reports` reads the public reports map through the site's own filter: `--type` and `--status` take an id or a name fragment (a wrong value lists the choices, accents and case ignored), `--from/--to` filter the report date, and the answer carries the lists of types and statuses; rows give id, date, type, status, place and text. `report ID` adds the town's answer. `status` asks the request-status form of the home page: `--registry` (default the general registry), `--name` as written on the request, `--number`, `--year`; the answer is `not_found`, `in_progress` (with the answer deadline) or `solved`, and the form's own validation messages come back as exit 2. These four read through a CSRF token and a cookie that live for one run only; the status and reports reads are never cached.
+
 Not covered: a list of supported towns (neither platform publishes one: regista.ro links a handful of clients and `emol.ro/` redirects to its login; any town on either platform works by its subdomain or locality code), and search inside the PDFs (`list` matches titles and numbers; download the file and read it with a PDF tool).
 
 The document library’s local and national menus may publish no entries. Its management route redirects to login. The staff and citizen portals, voting and editing views, session-setting POSTs, and bulk export buttons are outside this CLI’s public register and file routes.
@@ -93,7 +103,7 @@ For a live attachment check, list a decision by number and year, then pass its r
 
 ## Sessions
 
-Regista and eMOL serve these reads without a login, token, session or cookies. Both were verified with new cache directories. A refusal returns exit 5. The public Regista attachment URLs use opaque record IDs and work without cookies.
+Regista and eMOL serve the register reads without a login, token, session or cookies. Both were verified with new cache directories. The Regista forms behind `reports` and `status` check a CSRF token against a session cookie: the CLI opens that session for the one run and drops it. A refusal returns exit 5. The public Regista attachment URLs use opaque record IDs and work without cookies.
 
 ## Configuration
 
@@ -117,4 +127,4 @@ The cache directory is `--cache DIR`, else `$XDG_CACHE_HOME/regista-mol` (defaul
 
 ## Release
 
-Version 2.1.0. See the [changelog](CHANGELOG.md), [MIT licence](LICENSE) and [security reporting instructions](SECURITY.md).
+See [docs/COVERAGE.md](docs/COVERAGE.md) for every site feature and its command. Version 2.1.0. See the [changelog](CHANGELOG.md), [MIT licence](LICENSE) and [security reporting instructions](SECURITY.md).
