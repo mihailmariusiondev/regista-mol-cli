@@ -3,6 +3,7 @@
 import argparse
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
+import difflib
 from email.utils import parsedate_to_datetime
 import fcntl
 import hashlib
@@ -13,6 +14,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shlex
 import sys
 import tempfile
 import time
@@ -51,6 +53,7 @@ class Failure(Exception):
         self.kind = kind or {1: "error", 2: "usage", 4: "upstream", 5: "blocked"}.get(code, "error")
 
 
+LIMIT = 100  # default row cap of `list`
 NEXT = {"usage": "run `regista-mol --help` or `regista-mol <command> --help`",
         "no_municipality": "pass --municipality TOWN, or set REGISTA_MOL_MUNICIPALITY (Regista subdomain) / REGISTA_MOL_EMOL_LOCALITY (eMOL locality code) in the environment or in ${XDG_CONFIG_HOME:-~/.config}/regista-mol/config",
         "blocked": "stop: the site refused or throttled. Do not retry before the cool-down in `regista-mol doctor --json` (same cache, cooldowns) ends",
@@ -489,12 +492,52 @@ class Emol(Client):
                  "text": clean(" ".join(cards)), "attachments": list(dict.fromkeys(urljoin(register["url"], unescape(u)) for u in links))}]
 
 
+ROOT, ARGV = [], []  # the top-level parser and the arguments being parsed, for the hint of a usage error raised by a sub-parser
+
+
+def hint(parser, argv, message):
+    """next_step of an argparse error: the full corrected command when a valid word is close to the bad one, else the --help to run.
+    Same function as cli_session.cli.hint (this CLI does not depend on cli-session). shortcut: reads argparse's private _actions."""
+    sub, path = parser, [parser.prog]
+    for tok in argv:
+        for a in sub._actions:
+            if isinstance(a, argparse._SubParsersAction) and tok in a.choices:
+                sub = a.choices[tok]
+                path.append(tok)
+                break
+    bad = re.match(r"unrecognized arguments: (\S+)", message) or re.search(r"invalid choice: '([^']*)'", message)
+    if bad:
+        word = bad[1].split("=")[0]
+        if word.startswith("-"):
+            pool = [s for a in sub._actions for s in a.option_strings]
+        else:
+            pool = re.sub(r"['\"]", "", (re.search(r"choose from (.*)\)", message) or [None, ""])[1]).split(", ")
+        close = difflib.get_close_matches(word, pool, 1, 0.6)
+        if close:
+            return "Did you mean `%s`?" % shlex.join([parser.prog] + [close[0] + t[len(word):] if t.split("=")[0] == word else t for t in argv])
+    return f"Run `{' '.join(path)} --help`."
+
+
 class Parser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **{"allow_abbrev": False, **kwargs})  # an abbreviation must never resolve to another flag
 
     def error(self, message):
-        raise Failure(2, message)
+        raise Failure(2, message, next_step=hint(ROOT[0], ARGV, message) if ROOT else None)
+
+
+def fields(value):
+    return [f for f in value.split(",") if f]
+
+
+def project(rows, wanted):
+    known = {key for row in rows for key in row}
+    for field in wanted:
+        if rows and field not in known:
+            close = difflib.get_close_matches(field, sorted(known), 1, 0.6)
+            raise Failure(2, f"unknown field {field!r} in --fields", next_step=(f"Did you mean {close[0]!r}? " if close else "") +
+                          "The fields of this command's rows: " + ", ".join(sorted(known)) + ".")
+    return [{field: row.get(field) for field in wanted} for row in rows]
 
 
 def emit(machine, ok, code, data=None, error=None, responses=None, outcome=None, note=None):
@@ -618,6 +661,7 @@ def selftest(options, town, cache):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    ARGV[:] = argv
     machine = "--json" in argv
     # Global options sit on the top parser and, with SUPPRESS defaults, on every command, so they work on either side of it.
     common = Parser(add_help=False, argument_default=argparse.SUPPRESS)
@@ -640,8 +684,11 @@ def main(argv=None):
     filters.add_argument("--query", help="case- and accent-insensitive title or number")
     filters.add_argument("--from", dest="date_from", metavar="DATE", help="records dated on or after DATE (YYYY, YYYY-MM or YYYY-MM-DD); rows without a date drop out")
     filters.add_argument("--to", dest="date_to", metavar="DATE", help="records dated on or before DATE (YYYY, YYYY-MM = that whole month, or YYYY-MM-DD)")
-    filters.add_argument("--limit", type=int, help="keep at most N (>= 1) items; without --query/--from/--to paging stops once N rows are in (outcome truncated)")
+    filters.add_argument("--limit", "--amount", "--count", "--max", type=int, help=f"keep at most N (>= 1) items (default {LIMIT}, none with --all); without --query/--from/--to paging stops once N rows are in (outcome truncated)")
+    filters.add_argument("--all", "--all-pages", action="store_true", help="no row cap")
+    filters.add_argument("--fields", type=fields, metavar="A,B", help="keep only these keys of each item (for example id,number,title)")
     parser = Parser(description=__doc__, parents=[common, pick, filters], epilog="Choose a command. To search records, use list --query TEXT. Global options (--json, --source, --municipality, --cache, --max-age, --fresh) work before or after the command; so do list/download options (--register, --year, --query, --from, --to, --limit).")
+    ROOT[:] = [parser]
     commands = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
     commands.add_parser("registers", parents=[common], help="registers the municipality publishes (id, section, title)")
     doc = commands.add_parser("doctor", parents=[common], help="offline state report: cache, robots.txt, request clocks (no network unless --live)")
@@ -661,7 +708,7 @@ def main(argv=None):
         # a namespace instead of set_defaults: set_defaults would rewrite the parent actions shared with the commands
         options = parser.parse_args(argv, namespace=argparse.Namespace(
             json=False, source="regista", municipality=None, max_age=86400, fresh=False,
-            register=None, year=None, query=None, limit=None, date_from=None, date_to=None,
+            register=None, year=None, query=None, limit=None, date_from=None, date_to=None, all=False, fields=None,
             cache=Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "regista-mol"))
         machine = machine or options.json
         if options.fresh:
@@ -676,8 +723,10 @@ def main(argv=None):
             raise Failure(2, "max-age must be nonnegative and year must be 1900–9999")
         if options.limit is not None and options.limit < 1:
             raise Failure(2, "--limit must be >= 1")
+        if options.command == "list" and options.limit is None and not options.all:
+            options.limit = LIMIT
         dated = options.date_from or options.date_to
-        if options.command != "list" and (options.query or options.limit or dated) or options.command not in ("list", "download") and options.register:
+        if options.command != "list" and (options.query or options.limit or dated or options.all or options.fields) or options.command not in ("list", "download") and options.register:
             raise Failure(2, f"{options.command} takes no --register/--query/--limit/--from/--to")
         if any(d and not DAY.fullmatch(d) for d in (options.date_from, options.date_to)):
             raise Failure(2, "--from/--to take YYYY, YYYY-MM or YYYY-MM-DD")
@@ -725,7 +774,7 @@ def main(argv=None):
                     items = [{**row, **source} for row in rows if query in normalized(f"{row['number']} {row['title']}")
                              and (not dated or in_range(row.get("date") or row.get("published"), options.date_from, options.date_to))]
                     cut = options.limit is not None and (len(items) > options.limit or client.partial)
-                    items = items[:options.limit]
+                    items = project(items[:options.limit], options.fields) if options.fields else items[:options.limit]
                     data = {"register": register, "count": len(items), "register_total": None if client.partial else len(rows), "items": items}
                     # empty = the register has no rows (nothing published for that year); not_found = rows exist but none match --query
                     outcome = "truncated" if cut else "ok" if items else "not_found" if rows else "empty"

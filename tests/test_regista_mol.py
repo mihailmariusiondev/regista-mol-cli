@@ -508,3 +508,18 @@ def test_challenged_needs_a_challenge_marker_not_a_widget_word(cli):
     assert cli.mod.challenged({}, page, 403)  # the same markers with an error status
     assert cli.mod.challenged({}, b"<title>Just a moment...</title>", 200)
     assert cli.mod.challenged({"cf-mitigated": "challenge"}, b"", 200)
+
+
+def test_hints_aliases_and_fields(cli, capsys):
+    for argv, word, fix in ((("--json", "lst"), "lst", "--json list`?"),  # the fixture adds --cache DIR to the arguments
+                            (("--json", "list", "--qurey", "x"), "--qurey", "--json list --query x`?"),
+                            (("--json", "list", "--zzz"), "--zzz", "Run `regista-mol list --help`.")):
+        assert cli(*argv) == 2
+        e = envelope(capsys)["error"]
+        assert word in e["message"] and e["next_step"].endswith(fix)
+    assert cli("--json", "list", "--amount", "1", "--fields", "id,title", route=SITE) == 0
+    env = envelope(capsys)
+    assert env["outcome"] == "truncated" and [set(r) for r in env["data"]["items"]] == [{"id", "title"}]
+    assert cli("--json", "list", "--fields", "titel", route=SITE) == 2
+    assert "Did you mean 'title'?" in envelope(capsys)["error"]["next_step"]
+    assert cli("--json", "list", "--all", route=SITE) == 0 and envelope(capsys)["outcome"] == "ok"
