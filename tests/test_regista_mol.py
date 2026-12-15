@@ -1,4 +1,5 @@
 """Offline tests: the URL opener is faked, sockets are blocked by pytest-socket (--disable-socket)."""
+import html
 import importlib
 import io
 import json
@@ -6,6 +7,7 @@ import pathlib
 import re
 import subprocess
 import sys
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -631,3 +633,104 @@ def test_old_register_page_is_read_with_the_same_layout_reader(cli, capsys):
     assert any(call.endswith("/910012/old") for call in cli.calls) and not any(call.endswith("/910012") for call in cli.calls)
     assert cli("--json", "--source", "emol", "list", "--old") == 2
     assert "Regista only" in envelope(capsys)["error"]["message"]
+
+
+# ---- rule 16: the site's own page size, a request budget and cursors -----------------------------------------------
+
+def regista_table(total):
+    """A DataTables answer for the start and length the request asks for, over `total` synthetic rows."""
+    base = json.loads((FIX / "records.json").read_text())
+    row = base["data"][0]
+
+    def reply(request):
+        query = parse_qs(urlsplit(request.full_url).query)
+        start, length = int(query["start"][0]), int(query["length"][0])
+        assert length == 10  # the site's own DataTables page length
+        data = [{**row, "id": start + i + 1} for i in range(max(0, min(length, total - start)))]
+        return json.dumps({**base, "recordsFiltered": total, "recordsTotal": total, "data": data}).encode()
+    return reply
+
+
+def regista_site(total):
+    return [(r"/counter/", b"%PDF-1.4 synthetic"), (r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", (FIX / "home.html").read_bytes()),
+            (r"/910012\?draw", regista_table(total)), (r"/910012$", (FIX / "register.html").read_bytes())]
+
+
+def test_regista_walk_stops_at_20_requests_then_resumes(cli, capsys):
+    assert cli("--json", "list", "--query", "no such title", route=regista_site(5000)) == 0
+    env = envelope(capsys)
+    assert len(cli.calls) == 20 and env["outcome"] == "truncated"  # robots, index, register page, then 17 data pages
+    assert (env["data"]["next_cursor"], env["data"]["requests"]) == ("170", 20)
+    cli.calls.clear()
+    assert cli("--json", "list", "--query", "no such title", "--cursor", "170", route=regista_site(5000)) == 0
+    assert "start=170" in cli.calls[0] and len(cli.calls) == 20 and envelope(capsys)["data"]["next_cursor"] == "370"  # the index and the first page come from the cache
+
+
+def test_regista_all_stops_at_200_requests(cli, capsys):
+    assert cli("--json", "list", "--query", "no such title", "--all", route=regista_site(5000)) == 0
+    assert len(cli.calls) == 200 and envelope(capsys)["data"]["next_cursor"] == "1970"
+
+
+def test_regista_limit_cursor_is_the_exact_row_offset(cli, capsys):
+    assert cli("--json", "list", "--limit", "25", route=regista_site(5000)) == 0
+    env = envelope(capsys)
+    assert env["outcome"] == "truncated" and env["data"]["count"] == 25 and env["data"]["next_cursor"] == "25"
+    cli.calls.clear()
+    assert cli("--json", "list", "--limit", "25", "--cursor", "25", route=regista_site(5000)) == 0
+    assert envelope(capsys)["data"]["items"][0]["id"] == "26"
+
+
+def test_regista_resumed_walk_to_the_end_is_complete(cli, capsys):
+    assert cli("--json", "list", "--cursor", "20", "--all", route=regista_site(35)) == 0
+    env = envelope(capsys)
+    assert env["outcome"] == "ok" and env["data"]["count"] == 15 and env["data"]["next_cursor"] is None
+
+
+def test_regista_download_that_runs_out_of_budget_says_where_to_look_on(cli, capsys):
+    assert cli("--json", "download", "999999", "--out", str(cli.home / "x.pdf"), route=regista_site(5000)) == 1
+    err = envelope(capsys)["error"]
+    assert err["code"] == "local" and "--cursor 170" in err["next_step"]
+
+
+def test_dry_run_sends_nothing_and_cursor_is_checked(cli, capsys):
+    assert cli("--json", "list", "--limit", "30", "--dry-run", route=regista_site(5000)) == 0
+    env = envelope(capsys)
+    assert cli.calls == [] and env["outcome"] == "preview" and (env["data"]["estimated_requests"], env["data"]["max_requests"]) == (6, 20)
+    assert cli("--json", "list", "--cursor", "abc") == 2 and cli.calls == []
+    assert cli("--json", "registers", "--dry-run") == 2 and cli.calls == []
+    capsys.readouterr()
+
+
+def emol_page(total, per=20):
+    def reply(request):
+        page = int(parse_qs(urlsplit(request.full_url).query)["page"][0])
+        elements = [{"id": 100000 + i, "numar": str(i), "an": 2026, "nume_ro": f"Fictiv {i}", "dataemitere": "2026-02-10", "stare": {"text": "Adoptata"}}
+                    for i in range((page - 1) * per, min(page * per, total))]
+        blob = json.dumps({"options": {"filtruaniregistre": [2026], "selectedYearFiltruRegistre": 2026}, "totalElements": total,
+                           "elementsperpagedefault": per, "elements": elements})
+        return f'<div data-data="{html.escape(blob)}"></div>'.encode()
+    return reply
+
+
+def emol_site(total):
+    return [(r"emol\.ro/robots\.txt$", b""), (r"emol\.ro/example-xx/$", (FIX / "emol-home.html").read_bytes()), (r"/registru-hcl/\?an=2026&page=", emol_page(total))]
+
+
+def test_emol_walk_stops_at_20_requests_then_resumes_inside_the_year(cli, capsys):
+    assert cli("--json", "--source", "emol", "list", "--year", "2026", "--query", "no such title", route=emol_site(2000)) == 0
+    env = envelope(capsys)
+    assert len(cli.calls) == 20 and (env["outcome"], env["data"]["next_cursor"]) == ("truncated", "2026:19")  # robots, index, then 18 pages
+    cli.calls.clear()
+    assert cli("--json", "--source", "emol", "list", "--year", "2026", "--query", "no such title", "--cursor", "2026:99", route=emol_site(2000)) == 0
+    assert cli.calls[0].endswith("page=99") and envelope(capsys)["data"]["next_cursor"] is None  # pages 99 and 100 are the last two
+
+
+def test_emol_resumed_last_page_is_complete(cli, capsys):
+    assert cli("--json", "--source", "emol", "list", "--year", "2026", "--cursor", "2026:3", route=emol_site(45)) == 0
+    env = envelope(capsys)
+    assert env["outcome"] == "ok" and env["data"]["count"] == 5 and env["data"]["next_cursor"] is None
+
+
+def test_emol_unknown_cursor_year_is_usage(cli, capsys):
+    assert cli("--json", "--source", "emol", "list", "--year", "2026", "--cursor", "1999:2", route=emol_site(45)) == 2
+    assert envelope(capsys)["error"]["code"] == "usage"

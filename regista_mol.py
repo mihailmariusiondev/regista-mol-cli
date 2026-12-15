@@ -56,6 +56,8 @@ class Failure(Exception):
 
 
 LIMIT = 100  # default row cap of `list`, `forms` and `reports`
+CAP, CAP_ALL = 20, 200  # requests per run, by default and with --all (CLI contract rule 16)
+PAGE = 10  # rows per Regista request: the site's own table sets no page length, so DataTables uses its default of 10
 LISTING = ("list", "forms", "reports")
 EXTRA = ("forms", "reports", "report", "status")  # Regista pages beyond the gazette registers: they need no register discovery
 NEXT = {"usage": "run `regista-mol --help` or `regista-mol <command> --help`",
@@ -68,6 +70,10 @@ NEXT = {"usage": "run `regista-mol --help` or `regista-mol <command> --help`",
         "year_not_supported": "repeat the command without --year",
         "no_attachment": "the record has no downloadable file; read the record's `attachments` from `list`",
         "error": "run `regista-mol doctor --json` and read the message"}
+
+
+class Budget(Failure):
+    """The run's request budget is spent; the readers turn it into a partial result with a cursor."""
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -136,8 +142,10 @@ def clean(html):
 
 
 class Client:
-    def __init__(self, origin, cache, max_age, attempts=3):
+    def __init__(self, origin, cache, max_age, attempts=3, budget=CAP):
         self.origin = origin
+        self.budget, self.sent = budget, 0  # network attempts of this run; cache hits are free
+        self.next_cursor = None  # where a cut-off listing resumes
         self.attempts = attempts  # doctor --live uses 1: exactly one request
         self.cache = cache
         self.max_age = max_age
@@ -189,6 +197,9 @@ class Client:
             return Failure(5, f"{message}; cool-down until {stamp(until)}")
 
         for attempt in range(self.attempts):
+            if self.sent >= self.budget:
+                raise Budget(1, f"request budget of {self.budget} used up", "local", next_step=f"run again with the next_cursor of the result, or pass --all ({CAP_ALL} requests)")
+            self.sent += 1
             previous = float(clock.read_text()) if clock.exists() else 0
             wait = max(self.delay, random.uniform(10, 10.5) * 2**attempt)
             time.sleep(max(0, previous + wait - time.time()))
@@ -279,23 +290,29 @@ class Regista(Client):
                                      "title": clean(label), "url": urljoin(home_url, unescape(href)), **seen}
         return self.check_registers(found.values())
 
-    def records(self, register, year, enough=None):
-        """enough = stop paging once this many rows are in (the caller's --limit without --query)."""
+    def records(self, register, year, enough=None, cursor=None):
+        """enough = stop paging once this many rows are in (the caller's --limit without --query). cursor = the row offset to start at.
+        A spent request budget returns the rows read so far; next_cursor says where to carry on."""
         page = self.fetch(register["url"]).decode()
         block = re.search(r"var columns = (\{.*?\});\s*\n", page, re.S)
         columns = re.findall(r'"data":\s*"([^"]+)"', block.group(1)) if block else []
         if len(columns) < 3:
             self.drift("columns", "missing DataTables column definition")
-        rows, start = [], 0
+        rows, start = [], int(cursor or 0)
+        first = start
         while True:
-            params = {"draw": 1, "start": start, "length": 250, "search[value]": "", "search[regex]": "false"}
+            params = {"draw": 1, "start": start, "length": PAGE, "search[value]": "", "search[regex]": "false"}
             for i, name in enumerate(columns):
                 prefix = f"columns[{i}]"
                 params.update({prefix + "[data]": name, prefix + "[name]": "", prefix + "[orderable]": "false",
                                prefix + "[searchable]": str(i < len(columns) - 1).lower(),
                                prefix + "[search][value]": str(year) if year and i == 2 else "",
                                prefix + "[search][regex]": "false"})
-            body = self.fetch(register["url"] + "?" + urlencode(params), xhr=True)
+            try:
+                body = self.fetch(register["url"] + "?" + urlencode(params), xhr=True)
+            except Budget:
+                self.partial, self.next_cursor = True, str(start)
+                return rows
             try:
                 payload = json.loads(body)
             except ValueError:
@@ -308,9 +325,9 @@ class Regista(Client):
             rows.extend(records)
             start += len(records)
             if enough and len(rows) >= enough and start < total:
-                self.partial = True
+                self.partial, self.next_cursor = True, str(first + enough)
                 return rows
-            if start == total and len({row["id"] for row in rows}) == total:
+            if start == total and (first or len({row["id"] for row in rows}) == total):  # a resumed run cannot compare ids with the rows of earlier runs
                 return rows
             if not batch or start >= total:
                 raise Failure(4, "Regista returned incomplete or repeated records")
@@ -457,9 +474,9 @@ class Regista(Client):
 
 
 class Emol(Client):
-    def __init__(self, site, cache, max_age):
+    def __init__(self, site, cache, max_age, budget=CAP):
         self.site = site
-        super().__init__("https://emol.ro", cache, max_age)
+        super().__init__("https://emol.ro", cache, max_age, budget=budget)
 
     def page(self, key, query=""):
         return self.fetch("/".join(p for p in (self.origin, self.site, key) if p) + "/" + query).decode()
@@ -501,12 +518,13 @@ class Emol(Client):
             self.drift(attribute, "invalid embedded JSON")
 
 
-    def records(self, register, year, enough=None):
+    def records(self, register, year, enough=None, cursor=None):
+        """cursor = YEAR:PAGE for the year registers, PAGE for the document listings: the next page of the site's own listing."""
         key, section = register["key"], register["section"]
         if section == "document":
             return self.static_document(register, year)
         if section in ("alte-documente", "documente-financiare"):
-            return self.documents(register, year, enough)
+            return self.documents(register, year, enough, cursor)
 
         registry = section == "registratura"
         parameter = "year" if registry else "an"
@@ -521,31 +539,43 @@ class Emol(Client):
             if not isinstance(years, list) or any(type(y) not in (int, str) for y in years):
                 self.drift(f"options.{option}", "expected a year list")
         rows = []
+        resume_year, _, resume_page = (cursor or "").partition(":")
+        if cursor and str(resume_year) not in map(str, years):
+            raise Failure(2, f"--cursor {cursor!r} names a year this register does not list ({', '.join(map(str, years))})", next_step="use the next_cursor of the previous result with the same --register and --year")
+        years = years[[str(y) for y in years].index(resume_year):] if cursor else years
         for y in years:
             if enough and len(rows) >= enough:
-                self.partial = True
+                self.partial, self.next_cursor = True, f"{y}:1"
                 return rows
             seen = set()
-            page = 1
+            page = int(resume_page) if cursor and str(y) == resume_year else 1
+            before = 0  # rows of this year on the pages before the first one read
             while True:
-                data = self.blob(self.page(key, f"?{parameter}={y}&page={page}"), "data-data")
+                try:
+                    html = self.page(key, f"?{parameter}={y}&page={page}")
+                except Budget:
+                    self.partial, self.next_cursor = True, f"{y}:{page}"
+                    return rows
+                data = self.blob(html, "data-data")
                 self.validate("emol_page", data)
+                if page > 1 and not seen:
+                    before = (page - 1) * int(data.get("elementsperpagedefault") or len(data["elements"]))
                 selected = data["options"].get(filter_key)
                 if selected is not None and str(selected) != str(y):
                     raise Failure(4, f"eMOL returned year {selected} for {key}, requested {y}")
                 batch = data["elements"]
                 records = [self.record(e, register, y) for e in batch]
                 ids = {record["id"] for record in records}
-                if seen & ids or len(ids) != len(batch) or (not batch and len(seen) != int(data["totalElements"])):
+                if seen & ids or len(ids) != len(batch) or (not batch and before + len(seen) != int(data["totalElements"])):
                     raise Failure(4, f"incomplete or repeated eMOL page for {key}, year {y}")
                 seen.update(ids)
                 rows.extend(records)
-                if len(seen) == int(data["totalElements"]):
+                if before + len(seen) == int(data["totalElements"]):
                     break
                 if enough and len(rows) >= enough:
-                    self.partial = True
+                    self.partial, self.next_cursor = True, f"{y}:{page + 1}"
                     return rows
-                if len(seen) > int(data["totalElements"]):
+                if before + len(seen) > int(data["totalElements"]):
                     raise Failure(4, f"eMOL record count changed for {key}, year {y}")
                 page += 1
         return rows
@@ -563,9 +593,10 @@ class Emol(Client):
                 "published": e.get("datapublicare"), "status": state.get("text") if isinstance(state, dict) else state,
                 "register": register["id"], "attachments": list(dict.fromkeys(urljoin(register["url"], file) for file in attachments if file))}
 
-    def documents(self, register, year, enough=None):
+    def documents(self, register, year, enough=None, cursor=None):
         key = register["key"]
-        html = self.page(key, f"?an={year}&page=1" if year else "")
+        page = int(cursor or 1)
+        html = self.page(key, f"?an={year}&page={page}" if year else f"?page={page}" if page > 1 else "")
         options = self.blob(html, "data-options")
         self.validate("emol_documents_options", options)
         selected = options.get("selectedYearFiltruRegistre")
@@ -577,22 +608,26 @@ class Emol(Client):
         rows = [self.record(e, register, selected) for e in rows]
         total = int(options.get("totalElements", len(rows)))
         start = len(rows)
-        page = 1
-        while len(rows) < total:
+        before = (page - 1) * int(options.get("elementsperpagedefault") or len(rows)) if page > 1 else 0  # rows on the pages of earlier runs
+        while before + len(rows) < total:
             if enough and len(rows) >= enough:
-                self.partial = True
+                self.partial, self.next_cursor = True, str(page + 1)
                 return rows
             page += 1
             query = "?" + urlencode({"an": year or selected or "", "page": page})
-            batch = self.blob(self.page(key, query), "data-elements")
+            try:
+                batch = self.blob(self.page(key, query), "data-elements")
+            except Budget:
+                self.partial, self.next_cursor = True, str(page)
+                return rows
             if not isinstance(batch, list):
                 self.drift("data-elements", "expected an array")
             batch = [self.record(e, register, selected) for e in batch]
             if not batch or {e["id"] for e in batch} & {e["id"] for e in rows}:
                 raise Failure(4, f"eMOL stopped after {len(rows)} of {total} documents for {key}")
             rows.extend(batch)
-        if len(rows) != total or len({e["id"] for e in rows}) != total:
-            raise Failure(4, f"eMOL advertised {total} documents for {key}, received {len(rows)} (first page {start})")
+        if before + len(rows) != total or len({e["id"] for e in rows}) != len(rows):
+            raise Failure(4, f"eMOL advertised {total} documents for {key}, received {before + len(rows)} (first page {start})")
         return rows
 
     def static_document(self, register, year):
@@ -828,9 +863,12 @@ def main(argv=None):
     filters.add_argument("--from", dest="date_from", metavar="DATE", help="records dated on or after DATE (YYYY, YYYY-MM or YYYY-MM-DD); rows without a date drop out")
     filters.add_argument("--to", dest="date_to", metavar="DATE", help="records dated on or before DATE (YYYY, YYYY-MM = that whole month, or YYYY-MM-DD)")
     filters.add_argument("--limit", "--amount", "--count", "--max", type=int, help=f"keep at most N (>= 1) items (default {LIMIT}, none with --all); without --query/--from/--to paging stops once N rows are in (outcome truncated)")
-    filters.add_argument("--all", "--all-pages", action="store_true", help="no row cap")
+    filters.add_argument("--all", "--all-pages", action="store_true", help=f"no row cap, and a run budget of {CAP_ALL} requests instead of {CAP}")
     filters.add_argument("--fields", type=fields, metavar="A,B", help="keep only these keys of each item (for example id,number,title)")
-    parser = Parser(description=__doc__, parents=[common, pick, years, filters], epilog="Choose a command. To search records, use list --query TEXT. Global options (--json, --source, --municipality, --cache, --max-age, --fresh) work before or after the command; so do list/download options (--register, --year, --query, --from, --to, --limit).")
+    reach = Parser(add_help=False, argument_default=argparse.SUPPRESS)
+    reach.add_argument("--cursor", help="carry on at the next_cursor of a cut-off run (Regista: a row offset; eMOL: YEAR:PAGE, or PAGE for a document listing); repeat the same --register, --year and --old")
+    reach.add_argument("--dry-run", action="store_true", help="send nothing; print the estimated and the maximum request count")
+    parser = Parser(description=__doc__, parents=[common, pick, years, filters, reach], epilog="Choose a command. To search records, use list --query TEXT. Global options (--json, --source, --municipality, --cache, --max-age, --fresh) work before or after the command; so do list/download options (--register, --year, --query, --from, --to, --limit).")
     ROOT[:] = [parser]
     commands = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
     commands.add_parser("registers", parents=[common], help="registers the municipality publishes (id, section, title)")
@@ -840,8 +878,9 @@ def main(argv=None):
     check.add_argument("--live", action="store_true", help="exercise public reads using discovered register and record IDs")
     for name, help_text in (("list", "list and filter public records (by text, date range or month)"),
                             ("download", "save one record's PDF or ZIP attachment")):
-        command = commands.add_parser(name, parents=[common, pick, years] + ([filters] if name == "list" else []), help=help_text)
+        command = commands.add_parser(name, parents=[common, pick, years, reach] + ([filters] if name == "list" else []), help=help_text)
         if name != "list":
+            command.add_argument("--all", "--all-pages", action="store_true", default=argparse.SUPPRESS, help=f"look for the record with a run budget of {CAP_ALL} requests instead of {CAP}")
             command.add_argument("id", help="native record ID from list")
             command.add_argument("--annexes", action="store_true", help="eMOL hcl only: download the record's annex ZIP. Use --year when the decision year is known.")
             command.add_argument("--attachment", type=int, default=1, help="1-based attachment when a record has several")
@@ -861,7 +900,7 @@ def main(argv=None):
         # a namespace instead of set_defaults: set_defaults would rewrite the parent actions shared with the commands
         options = parser.parse_args(argv, namespace=argparse.Namespace(
             json=False, source="regista", municipality=None, max_age=86400, fresh=False,
-            register=None, old=False, year=None, type=None, status=None, query=None, limit=None, date_from=None, date_to=None, all=False, fields=None,
+            register=None, old=False, year=None, type=None, status=None, query=None, limit=None, date_from=None, date_to=None, all=False, fields=None, cursor=None, dry_run=False,
             cache=Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "regista-mol"))
         machine = machine or options.json
         if options.fresh:
@@ -879,7 +918,11 @@ def main(argv=None):
         if options.command in LISTING and options.limit is None and not options.all:
             options.limit = LIMIT
         dated = options.date_from or options.date_to
-        if (options.command not in LISTING and (options.query or options.limit or dated or options.all or options.fields)
+        if options.command not in ("list", "download") and (options.cursor or options.dry_run):
+            raise Failure(2, f"{options.command} takes no --cursor or --dry-run")
+        if options.cursor and not re.fullmatch(r"\d+" if not emol else r"\d+(?::\d+)?", options.cursor):
+            raise Failure(2, f"--cursor {options.cursor!r} is not a next_cursor of this source", next_step="pass the next_cursor of the previous result unchanged")
+        if (options.command not in LISTING and (options.query or options.limit or dated or (options.all and options.command != "download") or options.fields)
                 or options.command == "forms" and dated or options.command not in ("list", "download") and options.register):
             raise Failure(2, f"{options.command} takes no --register" + ("" if options.command in LISTING else "/--query/--limit/--from/--to") + (" or --from/--to" if options.command == "forms" else ""))
         if options.old and emol:
@@ -894,6 +937,13 @@ def main(argv=None):
             raise Failure(2, "--annexes exists on eMOL only (--source emol, hcl register)")
         if options.command == "download" and (options.out.exists() or not options.out.parent.is_dir()):
             raise Failure(2, "output must be a new file in an existing directory")
+        if options.dry_run:  # an upper bound: robots.txt, the register index and the register page, then one request per page wanted (cache hits cost nothing)
+            cap = CAP_ALL if options.all else CAP
+            wanted = options.limit if options.command == "list" and not (options.query or dated) else None
+            pages = -(-wanted // (20 if emol else PAGE)) if wanted else cap
+            emit(machine, True, 0, {"dry_run": True, "estimated_requests": min(cap, 3 + pages), "max_requests": cap, "requests": 0, "next_cursor": None}, outcome="preview",
+                 note="an upper bound; pages already in the cache are not requested")
+            return 0
         cache = options.cache.expanduser().resolve()
         if options.command == "selftest":
             results = selftest(options, town, cache)
@@ -914,7 +964,8 @@ def main(argv=None):
         outcome = note = None
         with (cache / ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            client = Emol(town, cache, options.max_age) if emol else Regista(f"https://{town}.regista.ro", cache, options.max_age)
+            budget = CAP_ALL if options.all else CAP
+            client = Emol(town, cache, options.max_age, budget) if emol else Regista(f"https://{town}.regista.ro", cache, options.max_age, budget=budget)
             client.command = options.command
             registers = None if options.command in EXTRA else client.registers()
             if options.command == "registers":
@@ -928,21 +979,25 @@ def main(argv=None):
                     register = {**register, "url": register["url"] + "/old"}
                 if getattr(options, "annexes", False) and register["id"] != "registru-hcl":
                     raise Failure(2, "--annexes works on the hcl register only")
-                rows = client.records(register, options.year, None if options.command != "list" or options.query or dated else options.limit)
+                rows = client.records(register, options.year, None if options.command != "list" or options.query or dated else options.limit, options.cursor)
                 seen = [r["utc"] for r in client.responses if r["url"].startswith(register["url"])]
                 source = {"source_url": register["url"], "retrieved_utc": min(seen, default=None)}  # oldest response behind the rows
                 if options.command == "list":
                     query = normalized(options.query or "")
                     items = [{**row, **source} for row in rows if query in normalized(f"{row['number']} {row['title']}")
                              and (not dated or in_range(row.get("date") or row.get("published"), options.date_from, options.date_to))]
-                    cut = options.limit is not None and (len(items) > options.limit or client.partial)
+                    cut = options.limit is not None and (len(items) > options.limit or client.partial) or client.next_cursor is not None
                     items = project(items[:options.limit], options.fields) if options.fields else items[:options.limit]
-                    data = {"register": register, "count": len(items), "register_total": None if client.partial else len(rows), "items": items}
+                    data = {"register": register, "count": len(items), "register_total": None if client.partial else len(rows), "next_cursor": client.next_cursor, "requests": client.sent, "items": items}
                     # empty = the register has no rows (nothing published for that year); not_found = rows exist but none match --query
                     outcome = "truncated" if cut else "ok" if items else "not_found" if rows else "empty"
-                    note = f"--limit {options.limit}: more rows exist" if cut else None if items else ("no record matches the query in %d rows" % len(rows) if rows else "the register has no rows (not published, or none for this year)")
+                    note = (f"{CAP_ALL if options.all else CAP}-request budget or --limit {options.limit}: more rows exist, carry on with --cursor {client.next_cursor}" if client.next_cursor
+                            else f"--limit {options.limit}: more rows exist") if cut else None if items else ("no record matches the query in %d rows" % len(rows) if rows else "the register has no rows (not published, or none for this year)")
                 else:
                     selected = next((row for row in rows if row["id"] == options.id), None)
+                    if not selected and client.next_cursor:  # the walk stopped on the request budget before the record turned up
+                        raise Failure(1, f"record {options.id} is not in the {client.sent} requests read so far", "local",
+                                      next_step=f"look on with --cursor {client.next_cursor} (same --register and --year), or pass --all ({CAP_ALL} requests)")
                     if not selected:
                         raise Failure(4, f"record {options.id} is not in {register['id']}" + (f" for {options.year}" if options.year else ""), "not_found")
                     if options.annexes:  # the record page's "download annexes" button: a plain GET of a ZIP
