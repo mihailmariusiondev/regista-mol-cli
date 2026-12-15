@@ -1,6 +1,6 @@
 ---
 name: regista-mol-cli
-description: Read and download public Romanian municipal decisions (HCL), mayor's dispositions, drafts, financial documents and notices from the Monitorul Oficial Local of a town, on Regista (e.g. livezi.regista.ro) or eMOL (e.g. emol.ro/dej-cj). Use it to find a council decision or its annex by number, year or text, to check what a town published, or to fetch the signed PDF, even if the user only says "hotărâre", "HCL", "dispoziție" or "primăria publică".
+description: "Use to find or download a Romanian town's council decision (HCL), mayor's disposition or notice from Regista or eMOL (hotărâre, dispoziție, primărie). The regista-mol CLI does it with no browser, so never browse the town's site."
 ---
 
 # Municipal Official Gazette (Regista and eMOL)
@@ -18,3 +18,10 @@ Run `regista-mol` from PATH. The repo README has the register list, the JSON and
 - `outcome` separates `empty` (register has no rows or none that year: say "not published") from `not_found` (rows exist, query matches none). Items carry `source_url` and `retrieved_utc` to cite. `--year` on a static document (statute, regulations) is exit 4, not an empty list. `doctor --json` is the offline health check.
 
 - Run `selftest --live` for the configured town to exercise its public reads and download a discovered attachment to a temporary directory. `selftest` alone is offline. Exit 4 `drift` names a changed response field and command. Missing or invalid optional fields produce warnings in `note` and return the available data. `--soft-drift` remains accepted for existing callers.
+
+## Traps
+
+- Pipes: `set -o pipefail` first, or the exit code you see is the pipe's, not the CLI's. Never `| head -c N` on JSON (it cuts the envelope mid-object): use `--json | jq '...'` or the limit flag (`--limit N`).
+- Exit codes: 0 ok, 1 local failure, 2 usage, 4 upstream failed, drift or no attachment, 5 refused, throttled or challenged (stop); 3 is not used. Read `ok`, `outcome`, `exit_code` and the `next_step` hint of the JSON envelope, not the message text.
+- There is no default town: pass `--municipality SUBDOMAIN` (`--source emol` for eMOL, with its locality code): `regista-mol --municipality livezi list --year 2025 --query TEXT --json`, then `regista-mol --municipality livezi download ID --register decisions --year 2025 --out FILE --json`. The register flag is `--register` (alias `--kind`).
+- `outcome: empty` means the town published nothing that year; `not_found` means rows exist and none matches.
