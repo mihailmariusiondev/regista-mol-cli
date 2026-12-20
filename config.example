@@ -1,0 +1,4 @@
+# Copy to ${XDG_CONFIG_HOME:-$HOME/.config}/regista-mol/config.
+# Replace these fictional municipality labels. Environment variables override the file.
+REGISTA_MOL_MUNICIPALITY=exampletown
+REGISTA_MOL_EMOL_LOCALITY="example-xx"

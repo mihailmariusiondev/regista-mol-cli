@@ -1,0 +1,34 @@
+{
+  "draw": 1,
+  "recordsFiltered": 2,
+  "recordsTotal": 2,
+  "data": [
+    {
+      "id": 950001,
+      "character": "Individual",
+      "approvedRegistrationNumberPattern": "12",
+      "councilDecisionMetadata": {
+        "approvedCouncilDecisionTitle": "Aprobarea bugetului local fictiv pe anul 2026",
+        "debateDate": "<script>$(x).html(moment.unix(1767261600).format(\"L\"));</script>"
+      },
+      "initiators": [
+        {
+          "id": 960001,
+          "name": "Irina Exemplu-Fixtură"
+        }
+      ],
+      "5": "<a href=\"/counter/download_approved_council_decision_files/fixture-record/910012\">Descarcă</a>"
+    },
+    {
+      "id": 950002,
+      "character": "Individual",
+      "approvedRegistrationNumberPattern": "13",
+      "councilDecisionMetadata": {
+        "approvedCouncilDecisionTitle": "Hotărâre fictivă fără anexă",
+        "debateDate": ""
+      },
+      "initiators": [],
+      "5": ""
+    }
+  ]
+}

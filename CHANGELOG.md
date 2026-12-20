@@ -1,0 +1,27 @@
+# Changelog
+
+## Unreleased
+
+- Live requests are refused outside a mise install (`cli-session`'s installed-copy check runs before every network request). Requires Python 3.11; new dependency `cli-session`.
+
+- Request budget per run (CLI contract rule 16): 20 requests, 200 with `--all`, then stop with `next_cursor` and `truncated`; `list` and `download` take `--cursor` (Regista: a row offset; eMOL: `YEAR:PAGE`) and `--dry-run`, which prints the estimated request count.
+- A Regista table is read 10 rows per request, the page length of the site's own table (it was 250).
+- Add the Regista pages beyond the gazette: `forms`, `reports`, `report` and `status` (one-run CSRF cookie; POST support in the fetcher). Add `docs/COVERAGE.md`.
+- Generate the command inventory from CLI help and add an example configuration.
+- Use fictional record titles, parties, identifiers and attachment paths in fixtures.
+
+- Add offline and live self-tests that discover register and attachment IDs.
+- Check public response shapes on every read, with named drift errors for required fields and warnings for missing or invalid optional fields by default. Existing `--soft-drift` invocations still work. Verify the schemas with held-out captures and offline field mutations.
+- Respect active cooldowns before cache hits, pace network requests and distinguish recovery steps for network errors and robots refusals.
+- `--register` aliases `drafts`, `dispositions`, `draft-dispositions`, `statute` on both platforms and `financial`, `minutes`, `marriages` on Regista; its help lists them and says to run `registers` for anything else.
+- `list --from/--to` filter by record date (YYYY, YYYY-MM = a whole month, or YYYY-MM-DD).
+- `--register`, `--year`, `--query`, `--from`, `--to` and `--limit` also work before the command.
+
+## 2.1.0 (2026-11-29)
+
+- `--municipality` is case-insensitive (`Livezi` = `livezi`); its help says it is required unless configured.
+- Release files: MIT `LICENSE`, `SECURITY.md`, this changelog, licence in `pyproject.toml`.
+
+## 2
+
+- Read-only client with the JSON envelope (schema 2), documented exit codes, offline `doctor`, cool-down on 403/429/challenges and an offline test suite. Earlier history is in git.
