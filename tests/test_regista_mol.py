@@ -1,5 +1,6 @@
 """Offline tests: the URL opener is faked, sockets are blocked by pytest-socket (--disable-socket)."""
 import html
+from http.client import IncompleteRead
 import importlib
 import io
 import json
@@ -121,6 +122,10 @@ def test_list_limit_truncates(cli, capsys):
     assert cli("--json", "list", "--limit", "1", route=SITE) == 0
     env = envelope(capsys)
     assert env["outcome"] == "truncated" and env["data"]["count"] == 1
+    assert (env["data"]["truncated"], env["data"]["next_cursor"]) == (True, None) and "raise --limit" in env["note"]
+    assert cli("--json", "list", route=SITE) == 0
+    data = envelope(capsys)["data"]
+    assert (data["truncated"], data["next_cursor"]) == (False, None)
 
 
 def test_download_writes_only_the_new_local_file(cli, capsys):
@@ -741,3 +746,24 @@ def test_emol_resumed_last_page_is_complete(cli, capsys):
 def test_emol_unknown_cursor_year_is_usage(cli, capsys):
     assert cli("--json", "--source", "emol", "list", "--year", "2026", "--cursor", "1999:2", route=emol_site(45)) == 2
     assert envelope(capsys)["error"]["code"] == "usage"
+
+
+class Cut(Resp):
+    """A body cut half-way: http.client.IncompleteRead, which is not an OSError."""
+    def read(self):
+        raise IncompleteRead(b"%PDF", 100)
+
+
+def test_a_body_cut_half_way_is_retried_then_exit_4_retryable(cli, capsys):
+    assert cli("--json", "registers", route=[(r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", Cut(b""))]) == 4
+    error = envelope(capsys)["error"]
+    assert (error["code"], error["retryable"]) == ("upstream", True) and len(cli.calls) == 1 + 3
+
+
+def test_a_refusal_with_a_cut_body_still_blocks(cli, capsys):
+    class Page(io.BytesIO):
+        def read(self, *_):
+            raise IncompleteRead(b"no", 100)
+    refusal = cli.mod.HTTPError("https://exampletown.regista.ro/x", 403, "err", {}, Page())
+    assert cli("--json", "registers", route=[(r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", refusal)]) == 5
+    assert len(cooldowns(cli)) == 1

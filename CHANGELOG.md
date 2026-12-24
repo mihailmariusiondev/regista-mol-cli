@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `registers`, `list`, `forms` and `reports` always carry `truncated` and `next_cursor` in `data`.
+- An answer cut half-way or a dropped connection is retried like any network error, then exit 4 with `retryable: true` (it was exit 1).
+- The "Did you mean" of a usage error comes from `cli-session` and only corrects one slip (one letter added, missing or changed, or two neighbours swapped).
+
 - Live requests are refused outside a mise install (`cli-session`'s installed-copy check runs before every network request). Requires Python 3.11; new dependency `cli-session`.
 
 - Request budget per run (CLI contract rule 16): 20 requests, 200 with `--all`, then stop with `next_cursor` and `truncated`; `list` and `download` take `--cursor` (Regista: a row offset; eMOL: `YEAR:PAGE`) and `--dry-run`, which prints the estimated request count.

@@ -14,12 +14,12 @@ import os
 from pathlib import Path
 import random
 import re
-import shlex
 import sys
 import tempfile
 import time
 import unicodedata
 import zipfile
+from http.client import HTTPException
 from http.cookiejar import CookieJar
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
@@ -28,6 +28,7 @@ from urllib.robotparser import RobotFileParser
 from zoneinfo import ZoneInfo
 
 from cli_session import require_installed
+from cli_session.cli import hint
 from regista_mol_schemas import SCHEMAS, violations
 
 VERSION = "2.1.0"
@@ -142,6 +143,15 @@ def clean(html):
     return " ".join(unescape(re.sub(r"<[^>]*>", " ", html or "")).split())
 
 
+def error_page(error):
+    """The body of an HTTP error, whole or cut: the status still says what happened."""
+    try:
+        with error:
+            return error.read()
+    except (OSError, HTTPException) as cut:
+        return getattr(cut, "partial", b"")
+
+
 class Client:
     def __init__(self, origin, cache, max_age, attempts=3, budget=CAP):
         self.origin = origin
@@ -215,8 +225,7 @@ class Client:
                 break
             except HTTPError as error:
                 status = error.code
-                with error:
-                    page = error.read()
+                page = error_page(error)
                 if challenged(error.headers, page, status):  # before the 5xx branch: a challenge is never retried
                     raise halt(f"{url_parts.netloc} returned a browser challenge (HTTP {status})", error.headers) from error
                 if allow_missing and status in (404, 410):
@@ -228,7 +237,7 @@ class Client:
                     raise Failure(4, f"{url_parts.netloc} returned HTTP {status}") from error
                 if attempt == self.attempts - 1:
                     raise Failure(4, f"{url_parts.netloc} returned HTTP {status} after {self.attempts} attempt(s)", retryable=True) from error
-            except (URLError, TimeoutError) as error:
+            except (URLError, TimeoutError, ConnectionError, HTTPException) as error:  # a body cut half-way is an HTTPException
                 if attempt == self.attempts - 1:
                     raise Failure(4, f"{url_parts.netloc} could not be reached: {error}", retryable=True,
                                   next_step="check connectivity and retry the same read once later") from error
@@ -649,29 +658,6 @@ class Emol(Client):
 ROOT, ARGV = [], []  # the top-level parser and the arguments being parsed, for the hint of a usage error raised by a sub-parser
 
 
-def hint(parser, argv, message):
-    """next_step of an argparse error: the full corrected command when a valid word is close to the bad one, else the --help to run.
-    Same function as cli_session.cli.hint (this CLI does not depend on cli-session). shortcut: reads argparse's private _actions."""
-    sub, path = parser, [parser.prog]
-    for tok in argv:
-        for a in sub._actions:
-            if isinstance(a, argparse._SubParsersAction) and tok in a.choices:
-                sub = a.choices[tok]
-                path.append(tok)
-                break
-    bad = re.match(r"unrecognized arguments: (\S+)", message) or re.search(r"invalid choice: '([^']*)'", message)
-    if bad:
-        word = bad[1].split("=")[0]
-        if word.startswith("-"):
-            pool = [s for a in sub._actions for s in a.option_strings]
-        else:
-            pool = re.sub(r"['\"]", "", (re.search(r"choose from (.*)\)", message) or [None, ""])[1]).split(", ")
-        close = difflib.get_close_matches(word, pool, 1, 0.6)
-        if close:
-            return "Did you mean `%s`?" % shlex.join([parser.prog] + [close[0] + t[len(word):] if t.split("=")[0] == word else t for t in argv])
-    return f"Run `{' '.join(path)} --help`."
-
-
 class Parser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **{"allow_abbrev": False, **kwargs})  # an abbreviation must never resolve to another flag
@@ -833,8 +819,8 @@ def site_command(client, options):
     cut = options.limit is not None and len(rows) > options.limit
     items = rows[:options.limit]
     items = project(items, options.fields) if options.fields else items
-    data = {"count": len(items), "total": len(rows), key: items, **(total or {})}
-    return data, "truncated" if cut else "ok" if items else "empty", f"--limit {options.limit}: more rows exist" if cut else None
+    data = {"count": len(items), "total": len(rows), "truncated": cut, "next_cursor": None, key: items, **(total or {})}
+    return data, "truncated" if cut else "ok" if items else "empty", f"--limit {options.limit}: more rows exist, raise --limit" if cut else None
 
 
 def main(argv=None):
@@ -971,7 +957,7 @@ def main(argv=None):
             client.command = options.command
             registers = None if options.command in EXTRA else client.registers()
             if options.command == "registers":
-                data = {"count": len(registers), "registers": registers}
+                data = {"count": len(registers), "truncated": False, "next_cursor": None, "registers": registers}
             elif options.command in EXTRA:
                 data, outcome, note = site_command(client, options)
             else:
@@ -990,11 +976,11 @@ def main(argv=None):
                              and (not dated or in_range(row.get("date") or row.get("published"), options.date_from, options.date_to))]
                     cut = options.limit is not None and (len(items) > options.limit or client.partial) or client.next_cursor is not None
                     items = project(items[:options.limit], options.fields) if options.fields else items[:options.limit]
-                    data = {"register": register, "count": len(items), "register_total": None if client.partial else len(rows), "next_cursor": client.next_cursor, "requests": client.sent, "items": items}
+                    data = {"register": register, "count": len(items), "register_total": None if client.partial else len(rows), "truncated": cut, "next_cursor": client.next_cursor, "requests": client.sent, "items": items}
                     # empty = the register has no rows (nothing published for that year); not_found = rows exist but none match --query
                     outcome = "truncated" if cut else "ok" if items else "not_found" if rows else "empty"
                     note = (f"{CAP_ALL if options.all else CAP}-request budget or --limit {options.limit}: more rows exist, carry on with --cursor {client.next_cursor}" if client.next_cursor
-                            else f"--limit {options.limit}: more rows exist") if cut else None if items else ("no record matches the query in %d rows" % len(rows) if rows else "the register has no rows (not published, or none for this year)")
+                            else f"--limit {options.limit}: more rows exist, raise --limit") if cut else None if items else ("no record matches the query in %d rows" % len(rows) if rows else "the register has no rows (not published, or none for this year)")
                 else:
                     selected = next((row for row in rows if row["id"] == options.id), None)
                     if not selected and client.next_cursor:  # the walk stopped on the request budget before the record turned up
