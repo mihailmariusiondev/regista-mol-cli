@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `list` gives `next_cursor: null` when `--limit` cuts rows it had already read (eMOL pages, `--query`, `--from`, `--to`): the cursor skipped them.
+- A browser challenge cut half-way starts the cool-down at once (it was sent three times). A page that arrives without its `</html>` is exit 4, `retryable: true`, and is not cached (a short list of registers or forms passed as complete for 24 h).
 - `registers`, `list`, `forms` and `reports` always carry `truncated` and `next_cursor` in `data`.
 - An answer cut half-way or a dropped connection is retried like any network error, then exit 4 with `retryable: true` (it was exit 1).
 - The "Did you mean" of a usage error comes from `cli-session` and only corrects one slip (one letter added, missing or changed, or two neighbours swapped).

@@ -451,7 +451,7 @@ def test_page_and_record_required_fields(cli, capsys, site, pattern, old, new, f
 
 
 def test_emol_document_variants(cli, capsys):
-    home = b'<a href="https://emol.ro/example-xx/documente-financiare/bugete/">Budgets</a>'
+    home = b'<a href="https://emol.ro/example-xx/documente-financiare/bugete/">Budgets</a></html>'
     route = [(r"emol\.ro/example-xx/$", home),
              (r"/documente-financiare/bugete/$", (FIX / "emol-documents.html").read_bytes()), *EMOL]
     assert cli("list", "--json", "--source", "emol", "--register", "bugete", route=route) == 0
@@ -476,7 +476,7 @@ def test_regista_limit_stops_before_requesting_second_page(cli, capsys):
 
 # Incident test (static eMOL pages): --year used to return a silent empty list.
 def test_static_document_with_year_is_exit_4_not_an_empty_list(cli, capsys):
-    home = b'<a href="https://emol.ro/example-xx/statut/">Statute</a>'
+    home = b'<a href="https://emol.ro/example-xx/statut/">Statute</a></html>'
     route = [(r"emol\.ro/example-xx/$", home), (r"/statut/$", b"<html><body>Statute text</body></html>"), *EMOL]
     assert cli("list", "--json", "--source", "emol", "--register", "statut", "--year", "2026", route=route) == 4
     error = envelope(capsys)["error"]
@@ -720,7 +720,7 @@ def emol_page(total, per=20):
                     for i in range((page - 1) * per, min(page * per, total))]
         blob = json.dumps({"options": {"filtruaniregistre": [2026], "selectedYearFiltruRegistre": 2026}, "totalElements": total,
                            "elementsperpagedefault": per, "elements": elements})
-        return f'<div data-data="{html.escape(blob)}"></div>'.encode()
+        return f'<div data-data="{html.escape(blob)}"></div></html>'.encode()
     return reply
 
 
@@ -767,3 +767,34 @@ def test_a_refusal_with_a_cut_body_still_blocks(cli, capsys):
     refusal = cli.mod.HTTPError("https://exampletown.regista.ro/x", 403, "err", {}, Page())
     assert cli("--json", "registers", route=[(r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", refusal)]) == 5
     assert len(cooldowns(cli)) == 1
+
+
+@pytest.mark.parametrize("headers,partial", [({"cf-mitigated": "challenge"}, b""), ({}, b"<html><title>Just a moment")])
+def test_a_200_challenge_cut_half_way_is_sent_once_and_cools_down(cli, capsys, headers, partial):
+    class Page(Resp):
+        def read(self):
+            raise IncompleteRead(partial, 100)
+    assert cli("--json", "registers", route=[(r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", Page(b"", headers))]) == 5
+    assert len(cli.calls) == 2 and len(cooldowns(cli)) == 1 and envelope(capsys)["outcome"] == "blocked"
+
+
+def test_a_limit_that_cuts_rows_already_read_gives_no_cursor(cli, capsys):
+    for argv, route in ((("--source", "emol", "list", "--year", "2026"), emol_site(45)), (("list", "--query", "bugetului"), regista_site(500)),
+                        (("list", "--from", "2020"), regista_site(500))):
+        assert cli("--json", *argv, "--limit", "5", route=route) == 0
+        env = envelope(capsys)
+        assert (env["outcome"], env["data"]["count"], env["data"]["truncated"], env["data"]["next_cursor"]) == ("truncated", 5, True, None), argv
+        assert "raise --limit" in env["note"]
+    assert cli("--json", "--source", "emol", "list", "--year", "2026", "--limit", "20", route=emol_site(45)) == 0
+    assert envelope(capsys)["data"]["next_cursor"] == "2026:2"  # nothing read was cut: page 2 is the next row
+
+
+@pytest.mark.parametrize("argv,page,fixture", [
+    (("registers",), r"/monitorul-oficial-local$", "home.html"), (("--source", "emol", "registers"), r"example-xx/$", "emol-home.html"), (("forms",), r"/formulare$", "formulare.html")])
+def test_a_page_cut_with_no_length_header_is_not_a_short_list_and_is_not_cached(cli, capsys, argv, page, fixture):
+    whole = (FIX / fixture).read_bytes()
+    robots = (r"/robots\.txt$", b"")
+    assert cli("--json", *argv, route=[robots, (page, whole[:whole.rindex(b"</a>") + 4])]) == 4
+    error = envelope(capsys)["error"]
+    assert (error["code"], error["retryable"]) == ("upstream", True) and "</html>" in error["message"]
+    assert cli("--json", *argv, route=[robots, (page, whole)]) == 0

@@ -172,8 +172,8 @@ class Client:
         self.policy.parse(robots.decode("utf-8", errors="replace").splitlines())
         self.delay = self.policy.crawl_delay(AGENT) or 0
 
-    def fetch(self, url, *, xhr=False, allow_missing=False, data=None, cache=True):
-        """GET, or POST of the form `data` (urlencoded); cache=False always asks the site (a CSRF page or a live status)."""
+    def fetch(self, url, *, xhr=False, allow_missing=False, data=None, cache=True, html=False):
+        """GET, or POST of the form `data` (urlencoded); cache=False always asks the site (a CSRF page or a live status); html=True wants a page whole to its </html>."""
         url_parts = urlsplit(url)
         if (url_parts.scheme, url_parts.netloc) != ("https", urlsplit(self.origin).netloc):
             raise Failure(4, "URL is outside the municipal site")
@@ -218,10 +218,15 @@ class Client:
             save(clock, str(time.time()).encode())
             try:
                 with self.opener.open(Request(quote(url, safe=":/?&=%+,;@!$'()*~[]"), data=body, headers=headers, method="POST" if body else "GET"), timeout=30) as response:
-                    status = response.status
-                    content = response.read()
-                    if challenged(response.headers, content, status):
+                    status, cut = response.status, None
+                    try:
+                        content = response.read()
+                    except (OSError, HTTPException) as error:
+                        content, cut = getattr(error, "partial", b""), error
+                    if challenged(response.headers, content, status):  # before the retry: a challenge cut half-way is still one
                         raise halt(f"{url_parts.netloc} returned a browser challenge (HTTP {status})", response.headers)
+                    if cut:
+                        raise cut
                 break
             except HTTPError as error:
                 status = error.code
@@ -241,6 +246,8 @@ class Client:
                 if attempt == self.attempts - 1:
                     raise Failure(4, f"{url_parts.netloc} could not be reached: {error}", retryable=True,
                                   next_step="check connectivity and retry the same read once later") from error
+        if html and b"</html>" not in content.lower():  # cut with no length header: never cached, never read as a short list
+            raise Failure(4, f"{url} came without its </html>: cut half-way, or the page changed", retryable=True, next_step="retry the same read once later; if it repeats, the page changed")
         digest = hashlib.sha256(content).hexdigest()
         raw = self.cache / (digest + ".body")
         if not raw.exists():
@@ -290,7 +297,7 @@ class Client:
 class Regista(Client):
     def registers(self):
         home_url = self.origin + "/monitorul-oficial-local"
-        home = self.fetch(home_url).decode()
+        home = self.fetch(home_url, html=True).decode()
         seen = {"source_url": home_url, "retrieved_utc": self.responses[-1]["utc"]}
         found = {}
         for href, label in re.findall(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', home, re.S):
@@ -393,7 +400,7 @@ class Regista(Client):
 
     def forms(self):
         url = self.origin + "/formulare"
-        page = self.fetch(url).decode()
+        page = self.fetch(url, html=True).decode()
         seen = {"source_url": url, "retrieved_utc": self.responses[-1]["utc"]}
         rows = []
         for block in re.findall(r'<li class="col-lg-6">(.*?)</li>', page, re.S):
@@ -490,7 +497,7 @@ class Emol(Client):
         super().__init__("https://emol.ro", cache, max_age, budget=budget)
 
     def page(self, key, query=""):
-        return self.fetch("/".join(p for p in (self.origin, self.site, key) if p) + "/" + query).decode()
+        return self.fetch("/".join(p for p in (self.origin, self.site, key) if p) + "/" + query, html=True).decode()
 
     def registers(self):
         home = self.page("")
@@ -974,6 +981,8 @@ def main(argv=None):
                     query = normalized(options.query or "")
                     items = [{**row, **source} for row in rows if query in normalized(f"{row['number']} {row['title']}")
                              and (not dated or in_range(row.get("date") or row.get("published"), options.date_from, options.date_to))]
+                    if options.limit is not None and len(items) > options.limit and (emol or query or dated):
+                        client.next_cursor = None  # it says where reading stopped: following it would skip the rows cut here
                     cut = options.limit is not None and (len(items) > options.limit or client.partial) or client.next_cursor is not None
                     items = project(items[:options.limit], options.fields) if options.fields else items[:options.limit]
                     data = {"register": register, "count": len(items), "register_total": None if client.partial else len(rows), "truncated": cut, "next_cursor": client.next_cursor, "requests": client.sent, "items": items}
