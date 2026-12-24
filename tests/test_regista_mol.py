@@ -115,7 +115,17 @@ def test_emol_registers_and_list(cli, capsys):
 
 def test_list_query_miss_is_not_found(cli, capsys):
     assert cli("--json", "list", "--query", "nimic", route=SITE) == 0
-    assert envelope(capsys)["outcome"] == "not_found"
+    env = envelope(capsys)
+    assert env["outcome"] == "not_found" and env["data"]["rows_scanned"] > 0
+    assert cli("list", "--qury", "nimic") == 2
+    assert "--query nimic" in capsys.readouterr().err  # the correction is not only in --json
+
+
+def test_a_filter_on_a_cut_read_says_how_many_rows_it_saw(cli, capsys):
+    assert cli("--json", "list", "--query", "nimic", route=regista_site(500)) == 0
+    env = envelope(capsys)
+    assert env["outcome"] == "truncated" and 0 < env["data"]["rows_scanned"] < 500
+    assert f"only the {env['data']['rows_scanned']} rows" in env["note"]
 
 
 def test_list_limit_truncates(cli, capsys):

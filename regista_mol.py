@@ -706,7 +706,7 @@ def emit(machine, ok, code, data=None, error=None, responses=None, outcome=None,
         if note:
             print(note, file=sys.stderr)
     else:
-        print(error["message"], file=sys.stderr)
+        print(error["message"], error["next_step"], sep="\n", file=sys.stderr)
 
 
 def in_range(day, start, end):
@@ -985,11 +985,13 @@ def main(argv=None):
                         client.next_cursor = None  # it says where reading stopped: following it would skip the rows cut here
                     cut = options.limit is not None and (len(items) > options.limit or client.partial) or client.next_cursor is not None
                     items = project(items[:options.limit], options.fields) if options.fields else items[:options.limit]
-                    data = {"register": register, "count": len(items), "register_total": None if client.partial else len(rows), "truncated": cut, "next_cursor": client.next_cursor, "requests": client.sent, "items": items}
+                    data = {"register": register, "count": len(items), "register_total": None if client.partial else len(rows), "rows_scanned": len(rows), "truncated": cut, "next_cursor": client.next_cursor, "requests": client.sent, "items": items}
                     # empty = the register has no rows (nothing published for that year); not_found = rows exist but none match --query
                     outcome = "truncated" if cut else "ok" if items else "not_found" if rows else "empty"
                     note = (f"{CAP_ALL if options.all else CAP}-request budget or --limit {options.limit}: more rows exist, carry on with --cursor {client.next_cursor}" if client.next_cursor
                             else f"--limit {options.limit}: more rows exist, raise --limit") if cut else None if items else ("no record matches the query in %d rows" % len(rows) if rows else "the register has no rows (not published, or none for this year)")
+                    if cut and (query or dated):
+                        note += f"; the filters saw only the {len(rows)} rows read in this run"
                 else:
                     selected = next((row for row in rows if row["id"] == options.id), None)
                     if not selected and client.next_cursor:  # the walk stopped on the request budget before the record turned up

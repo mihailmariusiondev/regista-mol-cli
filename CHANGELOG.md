@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `list` says `rows_scanned`: with `--query`, `--from` or `--to` a cut answer covers only the rows read in that run, and the note says how many. Usage errors print the next step in text mode too.
 - `list` gives `next_cursor: null` when `--limit` cuts rows it had already read (eMOL pages, `--query`, `--from`, `--to`): the cursor skipped them.
 - A browser challenge cut half-way starts the cool-down at once (it was sent three times). A page that arrives without its `</html>` is exit 4, `retryable: true`, and is not cached (a short list of registers or forms passed as complete for 24 h).
 - `registers`, `list`, `forms` and `reports` always carry `truncated` and `next_cursor` in `data`.
