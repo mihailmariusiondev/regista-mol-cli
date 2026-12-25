@@ -41,7 +41,7 @@ ALIASES = {"decisions": "registrul-pentru-evidenta-hotararilor", "drafts": "regi
            "marriages": "declaratiilor-de-casatorie", "notices": "lit-a-g-si-care"}
 EMOL_ALIASES = {"hcl": "registru-hcl", "phcl": "registru-phcl", "dp": "registru-dp", "pdp": "registru-pdp", "decisions": "registru-hcl",
                 "drafts": "registru-phcl", "dispositions": "registru-dp", "draft-dispositions": "registru-pdp", "statute": "statut"}
-DAY = re.compile(r"\d{4}(?:-\d{2}(?:-\d{2})?)?")  # --from/--to: a year, month or day prefix of an ISO date
+DAY = re.compile(r"\d{4}(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?)?")  # --from/--to: a year, month or day prefix of an ISO date
 CHALLENGE_MARKERS = (b"Verifying your browser", b"_cf_chl_opt", b"<title>Just a moment", b"captcha-delivery.com")  # only on a challenge page
 WIDGET_MARKERS = (b"/cdn-cgi/challenge-platform/", b"g-recaptcha", b"h-captcha")  # also on normal pages (Cloudflare's JS script, contact forms): count only with an error status
 SETTINGS = {False: "REGISTA_MOL_MUNICIPALITY", True: "REGISTA_MOL_EMOL_LOCALITY"}  # keyed by --source emol
@@ -69,7 +69,7 @@ NEXT = {"usage": "run `regista-mol --help` or `regista-mol <command> --help`",
         "selftest": "read the failing check and run the named command for details",
         "drift": "check the named field on the public page and report the shape change with the command and source URL",
         "not_found": "list the register without --query (and run `registers`) to see the real IDs and years",
-        "year_not_supported": "repeat the command without --year",
+        "year_not_supported": "repeat the command without --year, --from and --to",
         "no_attachment": "the record has no downloadable file; read the record's `attachments` from `list`",
         "error": "run `regista-mol doctor --json` and read the message"}
 
@@ -203,7 +203,7 @@ class Client:
         clock = self.cache / (url_parts.netloc + ".clock")
 
         def halt(message, headers=None, default=6 * 3600):
-            until = time.time() + wait_seconds(headers, default)
+            until = time.time() + max(60, wait_seconds(headers, default))
             save(cooldown, json.dumps({"until": until, "until_utc": stamp(until), "reason": message}).encode())
             return Failure(5, f"{message}; cool-down until {stamp(until)}")
 
@@ -541,7 +541,10 @@ class Emol(Client):
         key, section = register["key"], register["section"]
         if section == "document":
             return self.static_document(register, year)
-        if section in ("alte-documente", "documente-financiare"):
+        listing = section in ("alte-documente", "documente-financiare")
+        if cursor and listing == (":" in cursor):
+            raise Failure(2, f"--cursor {cursor!r} is not a next_cursor of {key}, expected {'PAGE' if listing else 'YEAR:PAGE'}")
+        if listing:
             return self.documents(register, year, enough, cursor)
 
         registry = section == "registratura"
@@ -654,7 +657,7 @@ class Emol(Client):
         links = re.findall(r"""href=["']([^"']*/pluginfile\.php/[^"']+)["']""", html)
         cards = [c for c in cards if "document-empty-circle" not in c]
         if year:  # a static page has no years: say so instead of a silent empty list
-            raise Failure(4, f"{register['key']} is a static document without years; omit --year", "year_not_supported")
+            raise Failure(4, f"{register['key']} is a static document without years; omit --year, --from and --to", "year_not_supported")
         if not (cards or links):
             return []
         # same keys as the other eMOL rows (year, published, status are empty here); `text` exists only on static documents
@@ -926,6 +929,8 @@ def main(argv=None):
             raise Failure(2, f"{options.command} exists on Regista only (drop --source emol)")
         if any(d and not DAY.fullmatch(d) for d in (options.date_from, options.date_to)):
             raise Failure(2, "--from/--to take YYYY, YYYY-MM or YYYY-MM-DD")
+        if options.date_from and options.date_to and options.date_from[:len(options.date_to)] > options.date_to:
+            raise Failure(2, "--from is after --to")
         if options.year is None and options.date_from and options.date_to and options.date_from[:4] == options.date_to[:4]:
             options.year = int(options.date_from[:4])  # one-year range: let the site filter the year
         if getattr(options, "annexes", False) and not emol:

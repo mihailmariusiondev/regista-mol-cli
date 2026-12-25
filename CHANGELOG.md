@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `--from`/`--to` refuse a month above 12, a day above 31 and a range that starts after it ends (exit 2; they were `not_found`, exit 0). On a static document the error names `--from`/`--to` too.
+- An eMOL `--cursor` of the wrong shape for the register (`YEAR:PAGE`, or `PAGE` for a document listing) is exit 2 with the right shape, not an upstream error.
+- A block that says `Retry-After: 0` (or a date already past) still starts a cool-down of one minute at least (it was none).
 - `list` says `rows_scanned`: with `--query`, `--from` or `--to` a cut answer covers only the rows read in that run, and the note says how many. Usage errors print the next step in text mode too.
 - `list` gives `next_cursor: null` when `--limit` cuts rows it had already read (eMOL pages, `--query`, `--from`, `--to`): the cursor skipped them.
 - A browser challenge cut half-way starts the cool-down at once (it was sent three times). A page that arrives without its `</html>` is exit 4, `retryable: true`, and is not cached (a short list of registers or forms passed as complete for 24 h).

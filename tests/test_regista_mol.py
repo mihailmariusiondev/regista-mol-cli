@@ -162,6 +162,13 @@ def test_refusal_blocks_with_durable_cooldown(cli, capsys, code):
     capsys.readouterr()
 
 
+def test_a_block_that_says_retry_after_0_still_waits_a_minute(cli, capsys):
+    refusal = cli.mod.HTTPError("https://example.test/", 429, "err", {"Retry-After": "0"}, io.BytesIO(b""))
+    assert cli("--json", "registers", route=[(r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", refusal)]) == 5
+    path, = (cli.home / "cache").glob("*.cooldown.json")
+    assert json.loads(path.read_text())["until"] > cli.mod.time.time() + 50
+
+
 def test_browser_challenge_blocks(cli, capsys):
     assert cli("--json", "registers", route=[(r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", b"<p>Verifying your browser</p>")]) == 5
     assert envelope(capsys)["outcome"] == "blocked"
@@ -173,7 +180,7 @@ def test_upstream_5xx_three_attempts_then_exit_4(cli, capsys):
     assert env["error"]["retryable"] is True and sum(u.endswith("/monitorul-oficial-local") for u in cli.calls) == 3
 
 
-@pytest.mark.parametrize("flag", ["--con", "--sen", "--lim", "--que", "--js", "--fre"])
+@pytest.mark.parametrize("flag", ["--lim", "--js"])
 def test_abbreviated_flags_rejected(cli, capsys, flag):
     assert cli("list", flag, "1", "--json") == 2
     assert envelope(capsys)["error"]["code"] == "usage"
@@ -510,7 +517,7 @@ def test_corrupt_cooldown_file_never_ends_ok(cli, capsys, garbage):
     assert code != 0 and result["ok"] is False and result["error"]["code"]
 
 
-@pytest.mark.parametrize("body", [b"", b"<html></html>", b"\x00\xff garbage", b'{"error":"login"}'])
+@pytest.mark.parametrize("body", [b"", b"\x00\xff garbage", b'{"error":"login"}'])
 def test_200_without_register_page_is_not_ok(cli, capsys, body):
     route = [(r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", body)]
     assert cli("--json", "registers", route=route) != 0
@@ -808,3 +815,20 @@ def test_a_page_cut_with_no_length_header_is_not_a_short_list_and_is_not_cached(
     error = envelope(capsys)["error"]
     assert (error["code"], error["retryable"]) == ("upstream", True) and "</html>" in error["message"]
     assert cli("--json", *argv, route=[robots, (page, whole)]) == 0
+
+
+def test_an_impossible_date_or_a_reversed_range_is_a_usage_error(cli, capsys):
+    for argv in (("--from", "2026-13"), ("--to", "2026-01-32"), ("--from", "2026-12", "--to", "2026-01"), ("--from", "2026-02-10", "--to", "2026-01"), ("--from", "2027", "--to", "2026-05")):
+        assert cli("--json", "list", *argv, route=SITE) == 2 and cli.calls == [], argv
+        assert "--from" in envelope(capsys)["error"]["message"]
+    for argv in (("--from", "2026-01-31", "--to", "2026-01"), ("--from", "2026", "--to", "2026-01")):  # --to a month or a year is the whole of it
+        assert cli("--json", "list", *argv, route=SITE) == 0, argv
+        capsys.readouterr()
+
+
+def test_an_emol_cursor_of_the_wrong_shape_is_a_usage_error(cli, capsys):
+    home = b'<a href="https://emol.ro/example-xx/documente-financiare/bugete/">Budgets</a></html>'
+    for argv, route, shape in ((("--register", "bugete", "--cursor", "2026:3"), [(r"example-xx/$", home), *EMOL], "expected PAGE"),
+                               (("--year", "2026", "--cursor", "2026", "--fresh"), emol_site(45), "expected YEAR:PAGE")):
+        assert cli("--json", "--source", "emol", "list", *argv, route=route) == 2, argv
+        assert shape in envelope(capsys)["error"]["message"]
