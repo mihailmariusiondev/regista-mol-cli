@@ -121,6 +121,17 @@ def cooling(path):
         return {"until": None, "until_utc": None, "reason": "the cool-down file cannot be read", "active": True}
 
 
+def last_request(path):
+    """Time of the last request, 0 when there was none. A damaged clock counts as just now: the run waits its pause and the next write repairs it."""
+    try:
+        last = float(path.read_text())
+        return last if 0 <= last <= time.time() else time.time()  # NaN, infinite or a date still to come
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError):
+        return time.time()
+
+
 def challenged(headers, content, status=200):
     """A bot challenge is a block whatever the status code (Cloudflare header or challenge-page marker; a widget marker only with an error status)."""
     head = content[:8192]
@@ -227,7 +238,7 @@ class Client:
             if self.sent >= self.budget:
                 raise Budget(1, f"request budget of {self.budget} used up", "local", next_step=f"run again with the next_cursor of the result, or pass --all ({CAP_ALL} requests)")
             self.sent += 1
-            previous = float(clock.read_text()) if clock.exists() else 0
+            previous = last_request(clock)
             wait = max(self.delay, random.uniform(10, 10.5) * 2**attempt)
             time.sleep(max(0, previous + wait - time.time()))
             save(clock, str(time.time()).encode())
@@ -750,7 +761,7 @@ def doctor(cache, origin, live, town=None):
         live_result = None
     entries = [json.loads(p.read_text()) for p in cache.glob("*.json") if not p.name.endswith(".cooldown.json")] if cache.is_dir() else []
     bodies = list(cache.glob("*.body")) if cache.is_dir() else []
-    clocks = [{"host": p.name.removesuffix(".clock"), "last_request_utc": stamp(float(p.read_text())), "seconds_since": round(time.time() - float(p.read_text()))} for p in sorted(cache.glob("*.clock"))] if cache.is_dir() else []
+    clocks = [{"host": p.name.removesuffix(".clock"), "last_request_utc": stamp(last_request(p)), "seconds_since": round(time.time() - last_request(p))} for p in sorted(cache.glob("*.clock"))] if cache.is_dir() else []
     return {"version": VERSION, "python": sys.version.split()[0], "live_check": live, "live": live_result, "origin": origin, "municipality": town,
             "config_file": {"path": str(config_file()), "exists": config_file().is_file(), "settings": list(SETTINGS.values())}, "cache": str(cache), "cache_exists": cache.is_dir(),
             "cache_env": bool(os.environ.get("XDG_CACHE_HOME")), "auth_source": "none", "secret_names": [], "credentials": "none: public pages, no login, token or cookie",

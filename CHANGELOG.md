@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A damaged request clock (empty, not a number, `NaN`, infinite or in the future) counts as a request just now: the run waits its normal pause and writes a good one, and `doctor` works (both ended in an error).
 - A damaged cool-down file counts as a block (exit 5, with a new cool-down of six hours) and `doctor` reports it; both ended in exit 1 or 4, and an end time of `NaN` read as no block.
 - An empty `XDG_CACHE_HOME` means the default cache directory (it put the cache in the current directory).
 - `--from`/`--to` refuse a month above 12, a day above 31 and a range that starts after it ends (exit 2; they were `not_found`, exit 0). On a static document the error names `--from`/`--to` too.

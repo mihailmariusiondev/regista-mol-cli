@@ -508,6 +508,19 @@ def test_corrupt_cooldown_file_counts_as_a_block(cli, capsys, garbage):
     assert json.loads(file.read_text())["until"] > cli.mod.time.time() + 3600  # it ends by itself
 
 
+@pytest.mark.parametrize("damage", [b"", b"junk", b"\xff", b"NaN", b"inf", b"1e300"])
+def test_a_damaged_clock_counts_as_a_request_just_now(cli, capsys, monkeypatch, damage):
+    waits = []
+    monkeypatch.setattr(cli.mod.time, "sleep", waits.append)
+    clock = cli.home / "cache" / "exampletown.regista.ro.clock"
+    clock.parent.mkdir()
+    clock.write_bytes(damage)
+    assert cli("--json", "doctor") == 0
+    assert envelope(capsys)["data"]["request_clocks"][0]["seconds_since"] == 0
+    assert cli("--json", "registers", route=SITE) == 0
+    assert waits[0] == pytest.approx(10, abs=1) and float(clock.read_text()) <= cli.mod.time.time()
+
+
 def test_an_empty_xdg_cache_home_means_the_default_cache(cli, capsys, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", "")
     monkeypatch.setenv("HOME", str(cli.home))
