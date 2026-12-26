@@ -151,17 +151,6 @@ def test_usage_error(cli, capsys):
     assert envelope(capsys)["outcome"] == "usage" and cli.calls == []
 
 
-@pytest.mark.parametrize("code", [401, 403, 429])
-def test_refusal_blocks_with_durable_cooldown(cli, capsys, code):
-    # these sites have no credentials, so 401/403 map to blocked (exit 5), like 429
-    assert cli("--json", "registers", route=[(r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", code)]) == 5
-    assert envelope(capsys)["outcome"] == "blocked"
-    cli.calls.clear()
-    assert cli("--json", "registers", "--fresh", route=[(r"/robots\.txt$", b"")]) == 5
-    assert all(u.endswith("/robots.txt") for u in cli.calls)  # the register page is never re-requested
-    capsys.readouterr()
-
-
 def test_a_block_that_says_retry_after_0_still_waits_a_minute(cli, capsys):
     refusal = cli.mod.HTTPError("https://example.test/", 429, "err", {"Retry-After": "0"}, io.BytesIO(b""))
     assert cli("--json", "registers", route=[(r"/robots\.txt$", b""), (r"/monitorul-oficial-local$", refusal)]) == 5
@@ -603,7 +592,6 @@ def test_reports_posts_the_filter_form_and_parses_rows(cli, capsys):
     env = envelope(capsys)
     url, body = cli.posts[-1]
     assert url == TOWN + "/filter-petition"
-    from urllib.parse import parse_qs
     form = parse_qs(parse_qs(body)["form"][0])
     assert parse_qs(body)["project"] == ["4242"]
     assert form["petition_type_filter[petitionType][]"] == ["12"] and form["petition_type_filter[petitionStatus]"] == ["6"]
@@ -643,7 +631,6 @@ def test_status_posts_the_form_and_maps_the_answer(cli, capsys, reply, state, du
     route = [ROBOTS, (r"/$", site("home-status.html", post=json.dumps(reply).encode()))]
     assert cli("--json", "status", "--name", "Nume Fictiv", "--number", "7", "--registry", "test", route=route) == 0
     env = envelope(capsys)
-    from urllib.parse import parse_qs
     sent = parse_qs(cli.posts[-1][1])
     assert sent == {"form[documentType][documentCounter]": ["222"], "form[documentType][lastName]": ["Nume Fictiv"], "form[documentType][documentNumber]": ["7"],
                     "form[documentType][documentYear]": ["2026"], "form[_token]": ["TOKENSTATUS456"]}

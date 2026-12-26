@@ -17,62 +17,11 @@
     },
     "emol_page": {
       "properties": {
-        "afisaredetaliivoturi": {
-          "type": "boolean"
-        },
-        "availablelanguages": {
-          "type": "array"
-        },
-        "canSeeIstoricEvents": {
-          "type": "boolean"
-        },
-        "currentuserid": {
-          "type": "integer"
-        },
-        "dispozitiifluxcomplet": {
-          "type": "boolean"
-        },
         "elements": {
           "type": "array"
         },
         "elementsperpagedefault": {
           "type": "integer"
-        },
-        "excelurl": {
-          "type": "string"
-        },
-        "hasAdminRole": {
-          "type": "boolean"
-        },
-        "hasminorities": {
-          "type": "boolean"
-        },
-        "hidenotcreated": {
-          "type": "boolean"
-        },
-        "hotararifluxcomplet": {
-          "type": "boolean"
-        },
-        "isconsilierlocal": {
-          "type": "boolean"
-        },
-        "isiframe": {
-          "type": "boolean"
-        },
-        "isloggedin": {
-          "type": "boolean"
-        },
-        "labelelements": {
-          "type": "string"
-        },
-        "localitatecod": {
-          "type": "string"
-        },
-        "localitateid": {
-          "type": "string"
-        },
-        "localitatestemaurl": {
-          "type": "string"
         },
         "options": {
           "properties": {
@@ -91,59 +40,8 @@
           },
           "type": "object"
         },
-        "paginationBaseURL": {
-          "type": "string"
-        },
-        "paginationreactapp": {
-          "type": "string"
-        },
-        "partide": {
-          "type": "object"
-        },
-        "proiecte": {
-          "type": "array"
-        },
-        "strings": {
-          "type": "object"
-        },
-        "title": {
-          "type": "string"
-        },
-        "toplabelplural": {
-          "type": "string"
-        },
-        "toplabelselectedplural": {
-          "type": "string"
-        },
-        "toplabelselectedsingular": {
-          "type": "string"
-        },
-        "toplabelsingular": {
-          "type": "string"
-        },
         "totalElements": {
           "type": "integer"
-        },
-        "userAccessEdit": {
-          "type": "boolean"
-        },
-        "userAccessPublicare": {
-          "type": "boolean"
-        },
-        "userAccessSettings": {
-          "type": "boolean"
-        },
-        "userAccessView": {
-          "type": "boolean"
-        },
-        "userCanViewAndEdit": {
-          "type": "boolean"
-        },
-        "userCanViewAndEditVizaCFPP": {
-          "type": "boolean"
-        },
-        "wwwroot": {
-          "type": "string"
         }
       },
       "required": [

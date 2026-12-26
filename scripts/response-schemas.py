@@ -25,6 +25,7 @@ STABLE = {
     "emol_documents_options": set(),
     "register": {"id", "key", "section", "title", "url"},
 }
+EMOL_PAGE_FIELDS = {"elements", "elementsperpagedefault", "options", "totalElements"}
 EMOL_FIELDS = {
     "id", "numar", "an", "nume_ro", "titlu", "denumire", "obiect", "document", "fileurl",
     "dataemitere", "datainregistrare", "date", "datapublicare", "stare", "documentsversions",
@@ -60,7 +61,7 @@ def emol_samples(body):
         payload = json.loads(unescape(encoded))
         if block in EMOL_BLOCKS and isinstance(payload, dict):
             if block == "data-data" and "elements" in payload:
-                yield "emol_page", payload
+                yield "emol_page", {k: v for k, v in payload.items() if k in EMOL_PAGE_FIELDS}
                 yield from (("emol_row", {k: v for k, v in row.items() if k in EMOL_FIELDS}) for row in payload["elements"])
             if block == "data-options" and ("totalElements" in payload or "selectedYearFiltruRegistre" in payload):
                 yield "emol_documents_options", payload
