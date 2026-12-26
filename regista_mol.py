@@ -108,6 +108,19 @@ def wait_seconds(headers, default):
         return default
 
 
+def cooling(path):
+    """A cool-down file, or None. One that cannot be read counts as active: it was a block, only its end is lost."""
+    try:
+        c = json.loads(path.read_text())
+        if not 0 <= c["until"] < float("inf"):  # NaN too: it would compare as ended
+            raise ValueError
+        return {**c, "until_utc": c["until_utc"], "reason": c["reason"], "active": c["until"] > time.time()}
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"until": None, "until_utc": None, "reason": "the cool-down file cannot be read", "active": True}
+
+
 def challenged(headers, content, status=200):
     """A bot challenge is a block whatever the status code (Cloudflare header or challenge-page marker; a widget marker only with an error status)."""
     head = content[:8192]
@@ -183,10 +196,17 @@ class Client:
         key = hashlib.sha256((str(xhr) + url + (body or b"").decode()).encode()).hexdigest()
         index = self.cache / (key + ".json")
         cooldown = self.cache / (url_parts.netloc + ".cooldown.json")
-        if cooldown.exists():  # read under the cache lock, before cache hits
-            until = json.loads(cooldown.read_text())
-            if until["until"] > time.time():
-                raise Failure(5, f"{url_parts.netloc} is cooling down until {until['until_utc']} ({until['reason']})")
+
+        def halt(message, headers=None, default=6 * 3600):
+            until = time.time() + max(60, wait_seconds(headers, default))
+            save(cooldown, json.dumps({"until": until, "until_utc": stamp(until), "reason": message}).encode())
+            return Failure(5, f"{message}; cool-down until {stamp(until)}")
+
+        cool = cooling(cooldown)  # read under the cache lock, before cache hits
+        if cool and cool["active"]:
+            if cool["until"] is None:  # start a new one, so that it ends by itself
+                raise halt(f"{url_parts.netloc}: {cool['reason']}")
+            raise Failure(5, f"{url_parts.netloc} is cooling down until {cool['until_utc']} ({cool['reason']})")
         if cache and index.exists() and self.max_age > 0:
             entry = json.loads(index.read_text())
             raw = self.cache / entry["body"]
@@ -201,11 +221,6 @@ class Client:
         if body:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         clock = self.cache / (url_parts.netloc + ".clock")
-
-        def halt(message, headers=None, default=6 * 3600):
-            until = time.time() + max(60, wait_seconds(headers, default))
-            save(cooldown, json.dumps({"until": until, "until_utc": stamp(until), "reason": message}).encode())
-            return Failure(5, f"{message}; cool-down until {stamp(until)}")
 
         for attempt in range(self.attempts):
             require_installed()  # the one network call is below: refuses outside a mise install
@@ -738,12 +753,12 @@ def doctor(cache, origin, live, town=None):
     clocks = [{"host": p.name.removesuffix(".clock"), "last_request_utc": stamp(float(p.read_text())), "seconds_since": round(time.time() - float(p.read_text()))} for p in sorted(cache.glob("*.clock"))] if cache.is_dir() else []
     return {"version": VERSION, "python": sys.version.split()[0], "live_check": live, "live": live_result, "origin": origin, "municipality": town,
             "config_file": {"path": str(config_file()), "exists": config_file().is_file(), "settings": list(SETTINGS.values())}, "cache": str(cache), "cache_exists": cache.is_dir(),
-            "cache_env": "XDG_CACHE_HOME" in os.environ, "auth_source": "none", "secret_names": [], "credentials": "none: public pages, no login, token or cookie",
+            "cache_env": bool(os.environ.get("XDG_CACHE_HOME")), "auth_source": "none", "secret_names": [], "credentials": "none: public pages, no login, token or cookie",
             "entries": len(entries), "oldest_utc": min((e["utc"] for e in entries), default=None), "newest_utc": max((e["utc"] for e in entries), default=None),
             "body_files": len(bodies), "body_bytes": sum(p.stat().st_size for p in bodies), "default_max_age_s": 86400,
             "robots": [{"url": e["url"], "utc": e["utc"], "status": e["status"]} for e in entries if e["url"].endswith("/robots.txt")] or "none cached yet",
             "request_clocks": clocks,
-            "cooldowns": [{"host": p.name.removesuffix(".cooldown.json"), **c, "active": c["until"] > time.time()} for p in sorted(cache.glob("*.cooldown.json")) for c in [json.loads(p.read_text())]] if cache.is_dir() else [],
+            "cooldowns": [{"host": p.name.removesuffix(".cooldown.json"), **cooling(p)} for p in sorted(cache.glob("*.cooldown.json"))] if cache.is_dir() else [],
             "exit_codes": EXIT_CODES}
 
 
@@ -899,7 +914,7 @@ def main(argv=None):
         options = parser.parse_args(argv, namespace=argparse.Namespace(
             json=False, source="regista", municipality=None, max_age=86400, fresh=False,
             register=None, old=False, year=None, type=None, status=None, query=None, limit=None, date_from=None, date_to=None, all=False, fields=None, cursor=None, dry_run=False,
-            cache=Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "regista-mol"))
+            cache=Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "regista-mol"))
         machine = machine or options.json
         if options.fresh:
             options.max_age = 0

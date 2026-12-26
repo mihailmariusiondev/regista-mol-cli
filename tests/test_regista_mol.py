@@ -182,8 +182,8 @@ def test_upstream_5xx_three_attempts_then_exit_4(cli, capsys):
 
 @pytest.mark.parametrize("flag", ["--lim", "--js"])
 def test_abbreviated_flags_rejected(cli, capsys, flag):
-    assert cli("list", flag, "1", "--json") == 2
-    assert envelope(capsys)["error"]["code"] == "usage"
+    assert cli("list", flag, *["1"] * (flag == "--lim"), "--dry-run", "--json") == 2
+    assert flag in envelope(capsys)["error"]["message"]
 
 
 def test_doctor_offline(cli, capsys):
@@ -505,16 +505,25 @@ def cooldowns(cli):
     return list((cli.home / "cache").glob("*.cooldown.json"))
 
 
-@pytest.mark.parametrize("garbage", ["", "{not json", '"x"', "[]", '{"until": "soon"}'])
-def test_corrupt_cooldown_file_never_ends_ok(cli, capsys, garbage):
+@pytest.mark.parametrize("garbage", ["", "{not json", '"x"', "[]", '{"until": "soon"}', '{"until": NaN, "until_utc": "x", "reason": "x"}'])
+def test_corrupt_cooldown_file_counts_as_a_block(cli, capsys, garbage):
     assert cli("--json", "registers", route=SITE) == 0  # creates the cache and reaches the host name
     capsys.readouterr()
-    (cli.home / "cache").mkdir(exist_ok=True)
-    (cli.home / "cache" / "exampletown.regista.ro.cooldown.json").write_text(garbage)
+    file = cli.home / "cache" / "exampletown.regista.ro.cooldown.json"
+    file.write_text(garbage)
     cli.calls.clear()
-    code = cli("--json", "registers", "--fresh", route=SITE)
-    result = envelope(capsys)
-    assert code != 0 and result["ok"] is False and result["error"]["code"]
+    assert cli("--json", "doctor") == 0
+    assert envelope(capsys)["data"]["cooldowns"][0]["active"] is True
+    assert cli("--json", "registers", "--fresh", route=SITE) == 5 and cli.calls == []
+    assert envelope(capsys)["outcome"] == "blocked"
+    assert json.loads(file.read_text())["until"] > cli.mod.time.time() + 3600  # it ends by itself
+
+
+def test_an_empty_xdg_cache_home_means_the_default_cache(cli, capsys, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", "")
+    monkeypatch.setenv("HOME", str(cli.home))
+    assert cli.mod.main(["doctor", "--json"]) == 0
+    assert envelope(capsys)["data"]["cache"] == str(cli.home / ".cache" / "regista-mol")
 
 
 @pytest.mark.parametrize("body", [b"", b"\x00\xff garbage", b'{"error":"login"}'])

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A damaged cool-down file counts as a block (exit 5, with a new cool-down of six hours) and `doctor` reports it; both ended in exit 1 or 4, and an end time of `NaN` read as no block.
+- An empty `XDG_CACHE_HOME` means the default cache directory (it put the cache in the current directory).
 - `--from`/`--to` refuse a month above 12, a day above 31 and a range that starts after it ends (exit 2; they were `not_found`, exit 0). On a static document the error names `--from`/`--to` too.
 - An eMOL `--cursor` of the wrong shape for the register (`YEAR:PAGE`, or `PAGE` for a document listing) is exit 2 with the right shape, not an upstream error.
 - A block that says `Retry-After: 0` (or a date already past) still starts a cool-down of one minute at least (it was none).
